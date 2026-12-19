@@ -123,172 +123,424 @@ module Querious
       end
     end
 
-    # Internal column builder wrapper managing deterministic `MemoryPool` lifetime.
-    private class ColumnAppender
+    private enum FastFieldKind : UInt8
+      Null
+      Boolean
+      Int32
+      Int64
+      Float32
+      Float64
+      String
+      Bytes
+      Fixed
+      Enum
+      DecimalBytes
+      DecimalFixed
+      Fallback
+    end
+
+    private struct FieldPlan
+      getter kind : FastFieldKind
+      getter? nullable_union : Bool
+      getter null_branch_idx : Int32
+      getter out_col : Int32
+      getter fixed_size : Int32
+      getter schema : Schema
+      getter raw_schema : Schema
+
+      def initialize(
+        @kind : FastFieldKind,
+        @nullable_union : Bool,
+        @null_branch_idx : Int32,
+        @out_col : Int32,
+        @fixed_size : Int32,
+        @schema : Schema,
+        @raw_schema : Schema,
+      )
+      end
+    end
+
+    # Pre-sized direct-to-`AlignedBuffer` column builder for `AvroBatchReader`.
+    # Eliminates per-row `BufferBuilder` growth checks, `ValidityBitmapBuilder`
+    # calls, intermediate `String`/`Bytes` allocations, and `Avro::Value` boxing.
+    private class DirectColumnBuilder
+      DATA_BLOCK_SIZE = 64 * 1024
+
       getter data_type : Columnar::DataType
-      getter avro_schema : Schema
+      getter? has_validity : Bool
 
-      @bool_b : Columnar::BooleanArrayBuilder? = nil
-      @i32_b : Columnar::PrimitiveArrayBuilder(Int32)? = nil
-      @i64_b : Columnar::PrimitiveArrayBuilder(Int64)? = nil
-      @f32_b : Columnar::PrimitiveArrayBuilder(Float32)? = nil
-      @f64_b : Columnar::PrimitiveArrayBuilder(Float64)? = nil
-      @str_b : Columnar::Utf8ViewArrayBuilder? = nil
-      @bin_b : Columnar::BinaryViewArrayBuilder? = nil
-      @dec_b : Columnar::Decimal128ArrayBuilder? = nil
-      @null_len : Int32 = 0
+      @pool : Columnar::MemoryPool
+      @cap : Int32
+      @null_count : Int32 = 0
+      @val_buf : Columnar::AlignedBuffer? = nil
+      @val_ptr : Pointer(UInt8) = Pointer(UInt8).null
 
-      def initialize(@avro_schema : Schema, @data_type : Columnar::DataType, capacity : Int32, pool : Columnar::MemoryPool)
-        case @data_type.kind
-        when .null?
-          @null_len = 0
-        when .boolean?
-          @bool_b = Columnar::BooleanArrayBuilder.new(capacity, pool: pool)
-        when .int32?, .date32?
-          @i32_b = Columnar::PrimitiveArrayBuilder(Int32).new(capacity, pool: pool, data_type: @data_type)
-        when .int64?, .timestamp?
-          @i64_b = Columnar::PrimitiveArrayBuilder(Int64).new(capacity, pool: pool, data_type: @data_type)
-        when .float32?
-          @f32_b = Columnar::PrimitiveArrayBuilder(Float32).new(capacity, pool: pool)
-        when .float64?
-          @f64_b = Columnar::PrimitiveArrayBuilder(Float64).new(capacity, pool: pool)
-        when .utf8_view?
-          @str_b = Columnar::Utf8ViewArrayBuilder.new(capacity, pool: pool)
-        when .binary_view?
-          @bin_b = Columnar::BinaryViewArrayBuilder.new(capacity, pool: pool)
-        when .decimal128?
-          @dec_b = Columnar::Decimal128ArrayBuilder.new(@data_type, capacity, pool: pool)
-        else
-          @str_b = Columnar::Utf8ViewArrayBuilder.new(capacity, pool: pool)
+      @bool_buf : Columnar::AlignedBuffer? = nil
+      @bool_ptr : Pointer(UInt8) = Pointer(UInt8).null
+      @i32_buf : Columnar::AlignedBuffer? = nil
+      @i32_ptr : Pointer(Int32) = Pointer(Int32).null
+      @i64_buf : Columnar::AlignedBuffer? = nil
+      @i64_ptr : Pointer(Int64) = Pointer(Int64).null
+      @f32_buf : Columnar::AlignedBuffer? = nil
+      @f32_ptr : Pointer(Float32) = Pointer(Float32).null
+      @f64_buf : Columnar::AlignedBuffer? = nil
+      @f64_ptr : Pointer(Float64) = Pointer(Float64).null
+      @dec_buf : Columnar::AlignedBuffer? = nil
+      @dec_ptr : Pointer(Int128) = Pointer(Int128).null
+
+      @views_buf : Columnar::AlignedBuffer? = nil
+      @views_ptr : Pointer(Columnar::StringView) = Pointer(Columnar::StringView).null
+      @data_bufs : ::Array(Columnar::AlignedBuffer) = [] of Columnar::AlignedBuffer
+      @cur_data_buf : Columnar::AlignedBuffer? = nil
+      @cur_data_ptr : Pointer(UInt8) = Pointer(UInt8).null
+      @cur_data_off : Int32 = 0
+      @cur_data_cap : Int32 = 0
+      @is_binary : Bool = false
+
+      def initialize(
+        @data_type : Columnar::DataType,
+        nullable : Bool,
+        capacity : Int32,
+        @pool : Columnar::MemoryPool,
+      )
+        @cap = Math.max(capacity, 1)
+        @has_validity = nullable && !@data_type.kind.null?
+
+        begin
+          if @has_validity
+            words = Columnar::ValidityBitmap.words_for_bits(@cap)
+            vb = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: @pool, zero: true)
+            @val_buf = vb
+            @val_ptr = vb.data_ptr
+          end
+
+          case @data_type.kind
+          when .null?
+            # No value buffer needed
+          when .boolean?
+            words = Columnar::ValidityBitmap.words_for_bits(@cap)
+            b = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: @pool, zero: true)
+            @bool_buf = b
+            @bool_ptr = b.data_ptr
+          when .int32?, .date32?
+            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int32), pool: @pool, zero: nullable)
+            @i32_buf = b
+            @i32_ptr = b.as_ptr(Int32)
+          when .int64?, .timestamp?
+            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int64), pool: @pool, zero: nullable)
+            @i64_buf = b
+            @i64_ptr = b.as_ptr(Int64)
+          when .float32?
+            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Float32), pool: @pool, zero: nullable)
+            @f32_buf = b
+            @f32_ptr = b.as_ptr(Float32)
+          when .float64?
+            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Float64), pool: @pool, zero: nullable)
+            @f64_buf = b
+            @f64_ptr = b.as_ptr(Float64)
+          when .decimal128?
+            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int128), pool: @pool, zero: nullable)
+            @dec_buf = b
+            @dec_ptr = b.as_ptr(Int128)
+          when .binary_view?
+            @is_binary = true
+            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Columnar::StringView), pool: @pool, zero: false)
+            @views_buf = b
+            @views_ptr = b.as_ptr(Columnar::StringView)
+          else
+            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Columnar::StringView), pool: @pool, zero: false)
+            @views_buf = b
+            @views_ptr = b.as_ptr(Columnar::StringView)
+          end
+        rescue ex
+          release
+          raise ex
         end
       end
 
-      def decode_and_append(io : IO) : Nil
-        if @avro_schema.nullable_union?
-          bidx = BinaryDecoder.read_zigzag_long(io).to_i32
-          branch = @avro_schema.branches[bidx]
-          if branch.kind.null?
-            append_null
-            return
+      # Ensures space for at least `needed` rows (called once per block chunk, never per row).
+      def ensure_capacity(needed : Int32, current_rows : Int32) : Nil
+        return if needed <= @cap
+        new_cap = Math.max(@cap * 2, needed)
+
+        if vb = @val_buf
+          new_words = Columnar::ValidityBitmap.words_for_bits(new_cap)
+          new_vb = Columnar::AlignedBuffer.allocate(new_words.to_i64 * 8, pool: @pool, zero: true)
+          old_bytes = Columnar::ValidityBitmap.bytes_for_bits(current_rows)
+          if old_bytes > 0
+            Intrinsics.memcpy(new_vb.data_ptr.as(Void*), vb.data_ptr.as(Void*), old_bytes.to_u64, false)
           end
-          decode_non_null(io, branch)
-        else
-          decode_non_null(io, @avro_schema)
+          vb.release
+          @val_buf = new_vb
+          @val_ptr = new_vb.data_ptr
+        end
+
+        if b = @bool_buf
+          new_words = Columnar::ValidityBitmap.words_for_bits(new_cap)
+          nb = Columnar::AlignedBuffer.allocate(new_words.to_i64 * 8, pool: @pool, zero: true)
+          old_bytes = Columnar::ValidityBitmap.bytes_for_bits(current_rows)
+          if old_bytes > 0
+            Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), old_bytes.to_u64, false)
+          end
+          b.release
+          @bool_buf = nb
+          @bool_ptr = nb.data_ptr
+        elsif b = @i32_buf
+          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: @has_validity)
+          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Int32)).to_u64, false) if current_rows > 0
+          b.release
+          @i32_buf = nb
+          @i32_ptr = nb.as_ptr(Int32)
+        elsif b = @i64_buf
+          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: @has_validity)
+          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Int64)).to_u64, false) if current_rows > 0
+          b.release
+          @i64_buf = nb
+          @i64_ptr = nb.as_ptr(Int64)
+        elsif b = @f32_buf
+          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Float32), pool: @pool, zero: @has_validity)
+          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Float32)).to_u64, false) if current_rows > 0
+          b.release
+          @f32_buf = nb
+          @f32_ptr = nb.as_ptr(Float32)
+        elsif b = @f64_buf
+          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Float64), pool: @pool, zero: @has_validity)
+          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Float64)).to_u64, false) if current_rows > 0
+          b.release
+          @f64_buf = nb
+          @f64_ptr = nb.as_ptr(Float64)
+        elsif b = @dec_buf
+          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int128), pool: @pool, zero: @has_validity)
+          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Int128)).to_u64, false) if current_rows > 0
+          b.release
+          @dec_buf = nb
+          @dec_ptr = nb.as_ptr(Int128)
+        elsif b = @views_buf
+          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Columnar::StringView), pool: @pool, zero: false)
+          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Columnar::StringView)).to_u64, false) if current_rows > 0
+          b.release
+          @views_buf = nb
+          @views_ptr = nb.as_ptr(Columnar::StringView)
+        end
+
+        @cap = new_cap
+      end
+
+      @[AlwaysInline]
+      private def mark_valid(row : Int32) : Nil
+        if @has_validity
+          @val_ptr[row >> 3] |= (1_u8 << (row & 7))
         end
       end
 
-      private def decode_non_null(io : IO, s : Schema) : Nil
-        case s.kind
-        when .null?
-          append_null
-        when .boolean?
-          @bool_b.not_nil!.append(BinaryDecoder.read_boolean(io))
-        when .int?
-          @i32_b.not_nil!.append(BinaryDecoder.read_zigzag_int(io))
-        when .long?
-          @i64_b.not_nil!.append(BinaryDecoder.read_zigzag_long(io))
-        when .float?
-          @f32_b.not_nil!.append(BinaryDecoder.read_float(io))
-        when .double?
-          @f64_b.not_nil!.append(BinaryDecoder.read_double(io))
-        when .string?
-          len = BinaryDecoder.read_zigzag_long(io).to_i32
-          raise CodecError.new("Negative string length: #{len}") if len < 0
-          if len == 0
-            @str_b.not_nil!.append_bytes(Bytes.empty)
-          elsif io.is_a?(IO::Memory)
-            pos = io.pos
-            raise CodecError.new("Unexpected EOF reading Avro string") if pos + len > io.bytesize
-            @str_b.not_nil!.append_bytes(Bytes.new(io.buffer + pos, len))
-            io.pos = pos + len
-          else
-            buf = Bytes.new(len)
-            io.read_fully(buf)
-            @str_b.not_nil!.append_bytes(buf)
-          end
-        when .enum?
-          idx = BinaryDecoder.read_zigzag_int(io)
-          raise CodecError.new("Enum index #{idx} out of bounds") if idx < 0 || idx >= s.symbols.size
-          @str_b.not_nil!.append(s.symbols[idx])
-        when .bytes?
-          bytes = BinaryDecoder.read_bytes(io)
-          if dec = @dec_b
-            dec.append(LogicalTypes.decode_decimal(bytes))
-          else
-            @bin_b.not_nil!.append_bytes(bytes)
-          end
-        when .fixed?
-          bytes = BinaryDecoder.read_fixed(io, s.fixed_size)
-          if dec = @dec_b
-            dec.append(LogicalTypes.decode_decimal(bytes))
-          else
-            @bin_b.not_nil!.append_bytes(bytes)
-          end
-        else
-          val = BinaryDecoder.read(io, s)
-          if val.nil?
-            append_null
-          else
-            @str_b.not_nil!.append(val.to_s)
-          end
+      @[AlwaysInline]
+      def set_null(row : Int32) : Nil
+        @null_count += 1
+        unless @views_ptr.null?
+          @views_ptr[row] = Columnar::StringView.new
         end
       end
 
-      def append_null : Nil
-        if b = @bool_b
-          b.append_null
-        elsif b = @i32_b
-          b.append_null
-        elsif b = @i64_b
-          b.append_null
-        elsif b = @f32_b
-          b.append_null
-        elsif b = @f64_b
-          b.append_null
-        elsif b = @str_b
-          b.append_null
-        elsif b = @bin_b
-          b.append_null
-        elsif b = @dec_b
-          b.append_null
+      @[AlwaysInline]
+      def set_bool(row : Int32, v : Bool) : Nil
+        @bool_ptr[row >> 3] |= (1_u8 << (row & 7)) if v
+        mark_valid(row)
+      end
+
+      @[AlwaysInline]
+      def set_i32(row : Int32, v : Int32) : Nil
+        @i32_ptr[row] = v
+        mark_valid(row)
+      end
+
+      @[AlwaysInline]
+      def set_i64(row : Int32, v : Int64) : Nil
+        @i64_ptr[row] = v
+        mark_valid(row)
+      end
+
+      @[AlwaysInline]
+      def set_f32(row : Int32, v : Float32) : Nil
+        @f32_ptr[row] = v
+        mark_valid(row)
+      end
+
+      @[AlwaysInline]
+      def set_f64(row : Int32, v : Float64) : Nil
+        @f64_ptr[row] = v
+        mark_valid(row)
+      end
+
+      @[AlwaysInline]
+      def set_dec128(row : Int32, v : Int128) : Nil
+        @dec_ptr[row] = v
+        mark_valid(row)
+      end
+
+      @[AlwaysInline]
+      def set_bytes_ptr(row : Int32, src : Pointer(UInt8), len : Int32) : Nil
+        if len <= Columnar::StringView::INLINE_MAX_LEN
+          @views_ptr[row] = Columnar::StringView.make_inline(src, len)
         else
-          @null_len += 1
+          if @cur_data_off + len > @cur_data_cap
+            rotate_data_block(len)
+          end
+          off = @cur_data_off
+          Intrinsics.memcpy((@cur_data_ptr + off).as(Void*), src.as(Void*), len.to_u64, false)
+          @cur_data_off = off + len
+          @views_ptr[row] = Columnar::StringView.make_outline(src, len, @data_bufs.size, off)
+        end
+        mark_valid(row)
+      end
+
+      private def rotate_data_block(needed : Int32) : Nil
+        if cur = @cur_data_buf
+          if @cur_data_off > 0
+            if @cur_data_off < @cur_data_cap
+              sliced = cur.slice(0, @cur_data_off)
+              cur.release
+              @data_bufs << sliced
+            else
+              @data_bufs << cur
+            end
+          else
+            cur.release
+          end
+          @cur_data_buf = nil
+        end
+        cap = Math.max(DATA_BLOCK_SIZE, needed)
+        nb = Columnar::AlignedBuffer.allocate(cap.to_i64, pool: @pool, zero: false)
+        @cur_data_buf = nb
+        @cur_data_ptr = nb.data_ptr
+        @cur_data_off = 0
+        @cur_data_cap = cap
+      end
+
+      def finish(row_count : Int32) : Columnar::ColumnArray
+        validity : Columnar::ValidityBitmap? = nil
+        if vb = @val_buf
+          @val_buf = nil
+          @val_ptr = Pointer(UInt8).null
+          if @null_count == 0
+            vb.release
+          else
+            validity = Columnar::ValidityBitmap.new(vb, 0, row_count, @null_count)
+          end
+        end
+
+        if b = @bool_buf
+          @bool_buf = nil
+          @bool_ptr = Pointer(UInt8).null
+          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(b, 0, row_count), validity, row_count)
+        elsif b = @i32_buf
+          @i32_buf = nil
+          @i32_ptr = Pointer(Int32).null
+          Columnar::Int32Array.new(trim_buf(b, row_count * sizeof(Int32)), row_count, validity, @data_type)
+        elsif b = @i64_buf
+          @i64_buf = nil
+          @i64_ptr = Pointer(Int64).null
+          Columnar::Int64Array.new(trim_buf(b, row_count * sizeof(Int64)), row_count, validity, @data_type)
+        elsif b = @f32_buf
+          @f32_buf = nil
+          @f32_ptr = Pointer(Float32).null
+          Columnar::Float32Array.new(trim_buf(b, row_count * sizeof(Float32)), row_count, validity, @data_type)
+        elsif b = @f64_buf
+          @f64_buf = nil
+          @f64_ptr = Pointer(Float64).null
+          Columnar::Float64Array.new(trim_buf(b, row_count * sizeof(Float64)), row_count, validity, @data_type)
+        elsif b = @dec_buf
+          @dec_buf = nil
+          @dec_ptr = Pointer(Int128).null
+          Columnar::Decimal128Array.new(trim_buf(b, row_count * sizeof(Int128)), row_count, validity, @data_type)
+        elsif vb_views = @views_buf
+          @views_buf = nil
+          @views_ptr = Pointer(Columnar::StringView).null
+          if cur = @cur_data_buf
+            @cur_data_buf = nil
+            @cur_data_ptr = Pointer(UInt8).null
+            if @cur_data_off == 0
+              cur.release
+            elsif @cur_data_off < @cur_data_cap
+              sliced = cur.slice(0, @cur_data_off)
+              cur.release
+              @data_bufs << sliced
+            else
+              @data_bufs << cur
+            end
+          end
+          blocks = @data_bufs
+          @data_bufs = [] of Columnar::AlignedBuffer
+          views = trim_buf(vb_views, row_count * sizeof(Columnar::StringView))
+          if @is_binary
+            Columnar::BinaryViewArray.new(views, blocks, row_count, validity)
+          else
+            Columnar::Utf8ViewArray.new(views, blocks, row_count, validity)
+          end
+        else
+          validity.try(&.release)
+          Columnar::NullColumnArray.new(row_count)
         end
       end
 
-      def finish : Columnar::ColumnArray
-        if b = @bool_b
-          b.finish
-        elsif b = @i32_b
-          b.finish
-        elsif b = @i64_b
-          b.finish
-        elsif b = @f32_b
-          b.finish
-        elsif b = @f64_b
-          b.finish
-        elsif b = @str_b
-          b.finish
-        elsif b = @bin_b
-          b.finish
-        elsif b = @dec_b
-          b.finish
+      @[AlwaysInline]
+      private def trim_buf(buf : Columnar::AlignedBuffer, exact_bytes : Int32) : Columnar::AlignedBuffer
+        if exact_bytes.to_i64 < buf.byte_length
+          sliced = buf.slice(0, exact_bytes)
+          buf.release
+          sliced
         else
-          len = @null_len
-          @null_len = 0
-          Columnar::NullColumnArray.new(len)
+          buf
         end
       end
 
       def release : Nil
-        @bool_b.try(&.release)
-        @i32_b.try(&.release)
-        @i64_b.try(&.release)
-        @f32_b.try(&.release)
-        @f64_b.try(&.release)
-        @str_b.try(&.release)
-        @bin_b.try(&.release)
-        @dec_b.try(&.release)
+        if b = @val_buf
+          @val_buf = nil
+          @val_ptr = Pointer(UInt8).null
+          b.release
+        end
+        if b = @bool_buf
+          @bool_buf = nil
+          @bool_ptr = Pointer(UInt8).null
+          b.release
+        end
+        if b = @i32_buf
+          @i32_buf = nil
+          @i32_ptr = Pointer(Int32).null
+          b.release
+        end
+        if b = @i64_buf
+          @i64_buf = nil
+          @i64_ptr = Pointer(Int64).null
+          b.release
+        end
+        if b = @f32_buf
+          @f32_buf = nil
+          @f32_ptr = Pointer(Float32).null
+          b.release
+        end
+        if b = @f64_buf
+          @f64_buf = nil
+          @f64_ptr = Pointer(Float64).null
+          b.release
+        end
+        if b = @dec_buf
+          @dec_buf = nil
+          @dec_ptr = Pointer(Int128).null
+          b.release
+        end
+        if b = @views_buf
+          @views_buf = nil
+          @views_ptr = Pointer(Columnar::StringView).null
+          b.release
+        end
+        if b = @cur_data_buf
+          @cur_data_buf = nil
+          @cur_data_ptr = Pointer(UInt8).null
+          b.release
+        end
+        @data_bufs.each(&.release)
+        @data_bufs.clear
       end
     end
 
@@ -300,9 +552,10 @@ module Querious
       getter rows_written : Int64 = 0_i64
 
       @ocf : OcfWriter
-      @block_buf : IO::Memory
+      @raw_buf : Bytes
+      @raw_pos : Int32 = 0
       @block_rows : Int32
-      @field_plans : ::Array({Schema, Bool, Int32, Int32}) # {value_schema, nullable_union, null_idx, val_idx}
+      @field_plans : ::Array({Schema, Bool, UInt8, UInt8}) # {value_schema, nullable_union, null_tag_byte, val_tag_byte}
 
       def initialize(
         io : IO,
@@ -314,14 +567,15 @@ module Querious
       )
         @avro_schema = avro_schema || ArrowSchemaMapper.from_arrow(@arrow_schema)
         @ocf = OcfWriter.new(io, @avro_schema, codec: @codec, metadata: metadata)
-        @block_buf = IO::Memory.new(65_536)
+        @raw_buf = Bytes.new(131_072)
         @field_plans = @avro_schema.fields.map do |f|
           if f.schema.nullable_union?
             null_i = f.schema.branches[0].kind.null? ? 0 : 1
             val_i = 1 - null_i
-            {f.schema.branches[val_i], true, null_i, val_i}
+            # Zigzag encoding of 0 is 0x00, zigzag encoding of 1 is 0x02
+            {f.schema.branches[val_i], true, (null_i << 1).to_u8, (val_i << 1).to_u8}
           else
-            {f.schema, false, -1, -1}
+            {f.schema, false, 0_u8, 0_u8}
           end
         end
       end
@@ -335,37 +589,45 @@ module Querious
         cols = batch.columns
 
         written_in_block = 0_i64
-        @block_buf.clear
+        @raw_pos = 0
 
-        n_rows.times do |logical_row|
+        logical_row = 0
+        while logical_row < n_rows
           phys_row = sel ? sel[logical_row].to_i32 : logical_row
-          n_cols.times do |ci|
+          ci = 0
+          while ci < n_cols
             col = cols[ci]
-            val_schema, is_nullable, null_i, val_i = @field_plans[ci]
+            val_schema, is_nullable, null_tag, val_tag = @field_plans[ci]
             if is_nullable
               if col.null?(phys_row)
-                BinaryEncoder.write_zigzag_long(@block_buf, null_i.to_i64)
+                ensure_raw_space(1)
+                @raw_buf.to_unsafe[@raw_pos] = null_tag
+                @raw_pos += 1
               else
-                BinaryEncoder.write_zigzag_long(@block_buf, val_i.to_i64)
-                write_column_value(@block_buf, col, phys_row, val_schema)
+                ensure_raw_space(1)
+                @raw_buf.to_unsafe[@raw_pos] = val_tag
+                @raw_pos += 1
+                write_column_value_raw(col, phys_row, val_schema)
               end
             else
-              write_column_value(@block_buf, col, phys_row, val_schema)
+              write_column_value_raw(col, phys_row, val_schema)
             end
+            ci += 1
           end
 
           written_in_block += 1_i64
           if written_in_block >= @block_rows
-            @ocf.write_raw_block(written_in_block, @block_buf.to_slice)
-            @block_buf.clear
+            @ocf.write_raw_block(written_in_block, @raw_buf[0, @raw_pos])
+            @raw_pos = 0
             @rows_written += written_in_block
             written_in_block = 0_i64
           end
+          logical_row += 1
         end
 
         if written_in_block > 0_i64
-          @ocf.write_raw_block(written_in_block, @block_buf.to_slice)
-          @block_buf.clear
+          @ocf.write_raw_block(written_in_block, @raw_buf[0, @raw_pos])
+          @raw_pos = 0
           @rows_written += written_in_block
         end
 
@@ -413,52 +675,116 @@ module Querious
       end
 
       @[AlwaysInline]
-      private def write_column_value(io : IO, col : Columnar::ColumnArray, row : Int32, avro_s : Schema) : Nil
+      private def ensure_raw_space(additional : Int32) : Nil
+        needed = @raw_pos + additional
+        return if needed <= @raw_buf.size
+        new_cap = Math.max(@raw_buf.size * 2, needed)
+        nb = Bytes.new(new_cap)
+        Intrinsics.memcpy(nb.to_unsafe.as(Void*), @raw_buf.to_unsafe.as(Void*), @raw_pos.to_u64, false) if @raw_pos > 0
+        @raw_buf = nb
+      end
+
+      @[AlwaysInline]
+      private def write_uvarint64_raw(v : UInt64) : Nil
+        ensure_raw_space(10)
+        p = @raw_buf.to_unsafe + @raw_pos
+        n = v
+        while n >= 0x80_u64
+          p.value = ((n & 0x7F_u64) | 0x80_u64).to_u8
+          p += 1
+          n >>= 7
+        end
+        p.value = n.to_u8
+        @raw_pos = (p + 1 - @raw_buf.to_unsafe).to_i32
+      end
+
+      @[AlwaysInline]
+      private def write_zigzag_int_raw(value : Int32) : Nil
+        u = ((value.to_u32! << 1) ^ (value >> 31).to_u32!).to_u64
+        write_uvarint64_raw(u)
+      end
+
+      @[AlwaysInline]
+      private def write_zigzag_long_raw(value : Int64) : Nil
+        u = ((value.to_u64! << 1) ^ (value >> 63).to_u64!)
+        write_uvarint64_raw(u)
+      end
+
+      @[AlwaysInline]
+      private def write_column_value_raw(col : Columnar::ColumnArray, row : Int32, avro_s : Schema) : Nil
         case col
         when Columnar::NullColumnArray
           nil
         when Columnar::BooleanArray
-          BinaryEncoder.write_boolean(io, col.raw_value(row))
+          ensure_raw_space(1)
+          @raw_buf.to_unsafe[@raw_pos] = col.raw_value(row) ? 1_u8 : 0_u8
+          @raw_pos += 1
         when Columnar::Int8Array
-          BinaryEncoder.write_zigzag_int(io, col.raw_value(row).to_i32)
+          write_zigzag_int_raw(col.raw_value(row).to_i32)
         when Columnar::Int16Array
-          BinaryEncoder.write_zigzag_int(io, col.raw_value(row).to_i32)
+          write_zigzag_int_raw(col.raw_value(row).to_i32)
         when Columnar::Int32Array
           if avro_s.kind.long?
-            BinaryEncoder.write_zigzag_long(io, col.raw_value(row).to_i64)
+            write_zigzag_long_raw(col.raw_value(row).to_i64)
           else
-            BinaryEncoder.write_zigzag_int(io, col.raw_value(row))
+            write_zigzag_int_raw(col.raw_value(row))
           end
         when Columnar::Int64Array
-          BinaryEncoder.write_zigzag_long(io, col.raw_value(row))
+          write_zigzag_long_raw(col.raw_value(row))
         when Columnar::UInt8Array
-          BinaryEncoder.write_zigzag_int(io, col.raw_value(row).to_i32)
+          write_zigzag_int_raw(col.raw_value(row).to_i32)
         when Columnar::UInt16Array
-          BinaryEncoder.write_zigzag_int(io, col.raw_value(row).to_i32)
+          write_zigzag_int_raw(col.raw_value(row).to_i32)
         when Columnar::UInt32Array
-          BinaryEncoder.write_zigzag_long(io, col.raw_value(row).to_i64)
+          write_zigzag_long_raw(col.raw_value(row).to_i64)
         when Columnar::UInt64Array
-          BinaryEncoder.write_zigzag_long(io, col.raw_value(row).to_i64!)
+          write_zigzag_long_raw(col.raw_value(row).to_i64!)
         when Columnar::Float32Array
-          BinaryEncoder.write_float(io, col.raw_value(row))
+          ensure_raw_space(4)
+          f32_v : Float32 = col.raw_value(row)
+          {% if flag?(:big_endian) %}
+            IO::ByteFormat::LittleEndian.encode(f32_v, @raw_buf[@raw_pos, 4])
+          {% else %}
+            Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), pointerof(f32_v).as(Void*), 4_u64, false)
+          {% end %}
+          @raw_pos += 4
         when Columnar::Float64Array
-          BinaryEncoder.write_double(io, col.raw_value(row))
+          ensure_raw_space(8)
+          f64_v : Float64 = col.raw_value(row)
+          {% if flag?(:big_endian) %}
+            IO::ByteFormat::LittleEndian.encode(f64_v, @raw_buf[@raw_pos, 8])
+          {% else %}
+            Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), pointerof(f64_v).as(Void*), 8_u64, false)
+          {% end %}
+          @raw_pos += 8
         when Columnar::Utf8ViewArray
           raw = col.raw_bytes(row)
-          BinaryEncoder.write_bytes(io, raw)
+          write_zigzag_long_raw(raw.size.to_i64)
+          unless raw.empty?
+            ensure_raw_space(raw.size)
+            Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false)
+            @raw_pos += raw.size
+          end
         when Columnar::BinaryViewArray
           raw = col.raw_bytes(row)
-          if avro_s.kind.fixed?
-            io.write(raw)
-          else
-            BinaryEncoder.write_bytes(io, raw)
+          unless avro_s.kind.fixed?
+            write_zigzag_long_raw(raw.size.to_i64)
+          end
+          unless raw.empty?
+            ensure_raw_space(raw.size)
+            Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false)
+            @raw_pos += raw.size
           end
         when Columnar::Decimal128Array
           unscaled = col.values_ptr[row]
-          if avro_s.kind.fixed?
-            io.write(LogicalTypes.encode_decimal(unscaled, fixed_size: avro_s.fixed_size))
-          else
-            BinaryEncoder.write_bytes(io, LogicalTypes.encode_decimal(unscaled))
+          bytes = avro_s.kind.fixed? ? LogicalTypes.encode_decimal(unscaled, fixed_size: avro_s.fixed_size) : LogicalTypes.encode_decimal(unscaled)
+          unless avro_s.kind.fixed?
+            write_zigzag_long_raw(bytes.size.to_i64)
+          end
+          unless bytes.empty?
+            ensure_raw_space(bytes.size)
+            Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), bytes.to_unsafe.as(Void*), bytes.size.to_u64, false)
+            @raw_pos += bytes.size
           end
         else
           raise CodecError.new("Unsupported Arrow column type for AvroWriter: #{col.class}")
@@ -466,9 +792,10 @@ module Querious
       end
     end
 
-    # Streams Avro OCF data into `Querious::Columnar::RecordBatch`es with true
-    # projection pushdown (non-projected fields are skipped without decoding or
-    # allocating) and deterministic `MemoryPool` cleanup.
+    # Streams Avro OCF data into `Querious::Columnar::RecordBatch`es using direct
+    # `Pointer(UInt8)` decoding into pre-sized `AlignedBuffer` / `Utf8ViewArray` builders,
+    # with true projection pushdown (non-projected fields skipped directly via pointer
+    # arithmetic) and deterministic `MemoryPool` cleanup.
     class AvroBatchReader
       getter avro_schema : Schema
       getter full_schema : Columnar::Schema
@@ -479,7 +806,7 @@ module Querious
       @pool : Columnar::MemoryPool
       @batch_size : Int32
       @proj_indices : ::Array(Int32)
-      @field_to_proj : ::Array(Int32) # maps writer field index -> output col index (or -1 if skipped)
+      @field_plans : ::Array(FieldPlan)
 
       def initialize(
         io : IO,
@@ -493,68 +820,112 @@ module Querious
         @proj_indices = @projection || (0...@full_schema.size).to_a
         @output_schema = @projection ? @full_schema.project(@proj_indices) : @full_schema
 
-        @field_to_proj = ::Array(Int32).new(@full_schema.size, -1)
+        field_to_proj = ::Array(Int32).new(@full_schema.size, -1)
         @proj_indices.each_with_index do |fi, out_i|
-          @field_to_proj[fi] = out_i
+          field_to_proj[fi] = out_i
+        end
+
+        @field_plans = @avro_schema.fields.map_with_index do |f, fi|
+          out_i = field_to_proj[fi]
+          raw_s = f.schema
+          if raw_s.nullable_union?
+            null_i = raw_s.branches[0].kind.null? ? 0 : 1
+            inner_s = raw_s.branches[1 - null_i]
+            kind = classify_schema_kind(inner_s)
+            FieldPlan.new(kind, true, null_i, out_i, inner_s.fixed_size, inner_s, raw_s)
+          else
+            kind = classify_schema_kind(raw_s)
+            FieldPlan.new(kind, false, -1, out_i, raw_s.fixed_size, raw_s, raw_s)
+          end
+        end
+      end
+
+      private def classify_schema_kind(s : Schema) : FastFieldKind
+        case s.kind
+        when .null?    then FastFieldKind::Null
+        when .boolean? then FastFieldKind::Boolean
+        when .int?     then FastFieldKind::Int32
+        when .long?    then FastFieldKind::Int64
+        when .float?   then FastFieldKind::Float32
+        when .double?  then FastFieldKind::Float64
+        when .string?  then FastFieldKind::String
+        when .enum?    then FastFieldKind::Enum
+        when .bytes?
+          s.logical_type == "decimal" ? FastFieldKind::DecimalBytes : FastFieldKind::Bytes
+        when .fixed?
+          s.logical_type == "decimal" ? FastFieldKind::DecimalFixed : FastFieldKind::Fixed
+        else
+          FastFieldKind::Fallback
         end
       end
 
       def each_batch(fetch : Int64? = nil, & : Columnar::RecordBatch ->) : Nil
         emitted = 0_i64
-        fields = @avro_schema.fields
-        n_fields = fields.size
+        plans = @field_plans
+        n_fields = plans.size
         n_out = @proj_indices.size
 
-        appenders : ::Array(ColumnAppender)? = nil
+        builders : ::Array(DirectColumnBuilder)? = nil
         cur_rows = 0
 
         begin
-          @ocf.each_block do |block|
+          @ocf.each_block_scratch do |block_count, payload|
             break if fetch && emitted >= fetch
-            bio = IO::Memory.new(block.payload, writable: false)
-            block_count = block.object_count
+            p = payload.to_unsafe
+            p_end = p + payload.size
+            remaining_in_block = block_count
 
-            i = 0_i64
-            while i < block_count
-              break if fetch && (emitted + cur_rows) >= fetch
+            while remaining_in_block > 0_i64
+              if f = fetch
+                left = f - (emitted + cur_rows)
+                break if left <= 0_i64
+                take = Math.min(Math.min(remaining_in_block, (@batch_size - cur_rows).to_i64), left).to_i32
+              else
+                take = Math.min(remaining_in_block, (@batch_size - cur_rows).to_i64).to_i32
+              end
 
-              if appenders.nil?
-                cap = Math.min(@batch_size, (block_count - i).to_i32)
-                if f = fetch
-                  rem = (f - emitted).to_i32
-                  cap = Math.min(cap, rem) if rem > 0
-                end
-                cap = Math.max(cap, 1)
-                apps = ::Array(ColumnAppender).new(n_out)
+              if builders.nil?
+                init_cap = Math.min(@batch_size, Math.max(take, 1))
+                b_arr = ::Array(DirectColumnBuilder).new(n_out)
                 begin
                   @proj_indices.each do |fi|
-                    apps << ColumnAppender.new(fields[fi].schema, @full_schema[fi].data_type, cap, @pool)
+                    b_arr << DirectColumnBuilder.new(@full_schema[fi].data_type, @full_schema[fi].nullable?, init_cap, @pool)
                   end
                 rescue ex
-                  apps.each(&.release)
+                  b_arr.each(&.release)
                   raise ex
                 end
-                appenders = apps
+                builders = b_arr
+              else
+                needed = cur_rows + take
+                builders.not_nil!.each(&.ensure_capacity(needed, cur_rows))
               end
 
-              apps_ref = appenders.not_nil!
-              fi = 0
-              while fi < n_fields
-                out_i = @field_to_proj[fi]
-                if out_i >= 0
-                  apps_ref[out_i].decode_and_append(bio)
-                else
-                  BinaryDecoder.skip(bio, fields[fi].schema)
+              b_ref = builders.not_nil!
+              end_row = cur_rows + take
+              row = cur_rows
+
+              while row < end_row
+                fi = 0
+                while fi < n_fields
+                  plan = plans[fi]
+                  out_i = plan.out_col
+                  if out_i >= 0
+                    p = decode_field_ptr(p, p_end, plan, b_ref[out_i], row)
+                  else
+                    p = skip_field_ptr(p, p_end, plan)
+                  end
+                  fi += 1
                 end
-                fi += 1
+                row += 1
               end
 
-              cur_rows += 1
-              i += 1_i64
+              cur_rows = end_row
+              remaining_in_block -= take.to_i64
 
               if cur_rows >= @batch_size
-                batch = build_batch(apps_ref, cur_rows)
-                appenders = nil
+                batch = build_batch(b_ref, cur_rows)
+                builders = nil
                 emitted += cur_rows.to_i64
                 cur_rows = 0
                 yield batch
@@ -562,15 +933,15 @@ module Querious
             end
           end
 
-          if cur_rows > 0 && (apps_ref = appenders)
-            batch = build_batch(apps_ref, cur_rows)
-            appenders = nil
+          if cur_rows > 0 && (b_ref = builders)
+            batch = build_batch(b_ref, cur_rows)
+            builders = nil
             emitted += cur_rows.to_i64
             cur_rows = 0
             yield batch
           end
         rescue ex
-          appenders.try(&.each(&.release))
+          builders.try(&.each(&.release))
           raise ex
         end
       end
@@ -586,14 +957,212 @@ module Querious
         end
       end
 
-      private def build_batch(appenders : ::Array(ColumnAppender), row_count : Int32) : Columnar::RecordBatch
-        cols = ::Array(Columnar::ColumnArray).new(appenders.size)
+      @[AlwaysInline]
+      private def read_uvarint64_ptr(p : Pointer(UInt8), p_end : Pointer(UInt8)) : {UInt64, Pointer(UInt8)}
+        raise CodecError.new("Unexpected EOF reading Avro varint") if p >= p_end
+        b0 = p.value
+        return {b0.to_u64, p + 1} if b0 < 0x80_u8
+        result = (b0 & 0x7F_u8).to_u64
+        shift = 7
+        cur = p + 1
+        loop do
+          raise CodecError.new("Unexpected EOF reading Avro varint") if cur >= p_end
+          b = cur.value
+          cur += 1
+          result |= ((b & 0x7F_u8).to_u64 << shift)
+          return {result, cur} if b < 0x80_u8
+          shift += 7
+          raise CodecError.new("Avro varint overflow") if shift >= 64
+        end
+      end
+
+      @[AlwaysInline]
+      private def read_zigzag_long_ptr(p : Pointer(UInt8), p_end : Pointer(UInt8)) : {Int64, Pointer(UInt8)}
+        u, np = read_uvarint64_ptr(p, p_end)
+        {((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!), np}
+      end
+
+      @[AlwaysInline]
+      private def read_zigzag_int_ptr(p : Pointer(UInt8), p_end : Pointer(UInt8)) : {Int32, Pointer(UInt8)}
+        u, np = read_uvarint64_ptr(p, p_end)
+        raise CodecError.new("Avro zigzag int out of 32-bit range") if u > UInt32::MAX.to_u64
+        u32 = u.to_u32
+        {((u32 >> 1).to_i32!) ^ -((u32 & 1_u32).to_i32!), np}
+      end
+
+      @[AlwaysInline]
+      private def read_union_branch_ptr(p : Pointer(UInt8), p_end : Pointer(UInt8)) : {Int32, Pointer(UInt8)}
+        raise CodecError.new("Unexpected EOF reading Avro union index") if p >= p_end
+        b0 = p.value
+        if b0 < 0x80_u8
+          return {(b0 >> 1).to_i32, p + 1} if (b0 & 1_u8) == 0_u8
+        end
+        v, np = read_zigzag_long_ptr(p, p_end)
+        {v.to_i32, np}
+      end
+
+      @[AlwaysInline]
+      private def decode_decimal_ptr(p : Pointer(UInt8), len : Int32) : Int128
+        return 0_i128 if len == 0
+        raise CodecError.new("Decimal byte length #{len} exceeds 16 bytes for Int128") if len > 16
+        neg = (p[0] & 0x80_u8) != 0_u8
+        acc : UInt128 = neg ? UInt128::MAX : 0_u128
+        i = 0
+        while i < len
+          acc = (acc << 8) | p[i].to_u128
+          i += 1
+        end
+        acc.to_i128!
+      end
+
+      @[AlwaysInline]
+      private def decode_field_ptr(
+        p : Pointer(UInt8),
+        p_end : Pointer(UInt8),
+        plan : FieldPlan,
+        builder : DirectColumnBuilder,
+        row : Int32,
+      ) : Pointer(UInt8)
+        if plan.nullable_union?
+          bidx, p = read_union_branch_ptr(p, p_end)
+          if bidx == plan.null_branch_idx
+            builder.set_null(row)
+            return p
+          end
+        end
+
+        case plan.kind
+        when FastFieldKind::Int64
+          i64_val, p = read_zigzag_long_ptr(p, p_end)
+          builder.set_i64(row, i64_val)
+          p
+        when FastFieldKind::Int32
+          i32_val, p = read_zigzag_int_ptr(p, p_end)
+          builder.set_i32(row, i32_val)
+          p
+        when FastFieldKind::Float64
+          raise CodecError.new("Unexpected EOF reading Avro double") if p + 8 > p_end
+          f64_val : Float64 = 0.0_f64
+          {% if flag?(:big_endian) %}
+            f64_val = IO::ByteFormat::LittleEndian.decode(Float64, Bytes.new(p, 8))
+          {% else %}
+            Intrinsics.memcpy(pointerof(f64_val).as(Void*), p.as(Void*), 8_u64, false)
+          {% end %}
+          builder.set_f64(row, f64_val)
+          p + 8
+        when FastFieldKind::Float32
+          raise CodecError.new("Unexpected EOF reading Avro float") if p + 4 > p_end
+          f32_val : Float32 = 0.0_f32
+          {% if flag?(:big_endian) %}
+            f32_val = IO::ByteFormat::LittleEndian.decode(Float32, Bytes.new(p, 4))
+          {% else %}
+            Intrinsics.memcpy(pointerof(f32_val).as(Void*), p.as(Void*), 4_u64, false)
+          {% end %}
+          builder.set_f32(row, f32_val)
+          p + 4
+        when FastFieldKind::Boolean
+          raise CodecError.new("Unexpected EOF reading Avro boolean") if p >= p_end
+          builder.set_bool(row, p.value != 0_u8)
+          p + 1
+        when FastFieldKind::String, FastFieldKind::Bytes
+          len64, p = read_zigzag_long_ptr(p, p_end)
+          raise CodecError.new("Negative Avro string/bytes length: #{len64}") if len64 < 0
+          slen = len64.to_i32
+          raise CodecError.new("Unexpected EOF reading Avro string/bytes") if p + slen > p_end
+          builder.set_bytes_ptr(row, p, slen)
+          p + slen
+        when FastFieldKind::Fixed
+          fsz = plan.fixed_size
+          raise CodecError.new("Unexpected EOF reading Avro fixed(#{fsz})") if p + fsz > p_end
+          builder.set_bytes_ptr(row, p, fsz)
+          p + fsz
+        when FastFieldKind::Enum
+          idx, p = read_zigzag_int_ptr(p, p_end)
+          syms = plan.schema.symbols
+          raise CodecError.new("Enum index #{idx} out of bounds") if idx < 0 || idx >= syms.size
+          sym = syms[idx]
+          builder.set_bytes_ptr(row, sym.to_unsafe, sym.bytesize)
+          p
+        when FastFieldKind::DecimalBytes
+          len64, p = read_zigzag_long_ptr(p, p_end)
+          raise CodecError.new("Negative Avro decimal bytes length: #{len64}") if len64 < 0
+          slen = len64.to_i32
+          raise CodecError.new("Unexpected EOF reading Avro decimal bytes") if p + slen > p_end
+          builder.set_dec128(row, decode_decimal_ptr(p, slen))
+          p + slen
+        when FastFieldKind::DecimalFixed
+          fsz = plan.fixed_size
+          raise CodecError.new("Unexpected EOF reading Avro decimal fixed(#{fsz})") if p + fsz > p_end
+          builder.set_dec128(row, decode_decimal_ptr(p, fsz))
+          p + fsz
+        when FastFieldKind::Null
+          builder.set_null(row)
+          p
+        else
+          rem = (p_end - p).to_i32
+          mem = IO::Memory.new(Bytes.new(p, rem), writable: false)
+          val = BinaryDecoder.read(mem, plan.schema)
+          if val.nil?
+            builder.set_null(row)
+          else
+            s = val.to_s
+            builder.set_bytes_ptr(row, s.to_unsafe, s.bytesize)
+          end
+          p + mem.pos
+        end
+      end
+
+      @[AlwaysInline]
+      private def skip_field_ptr(
+        p : Pointer(UInt8),
+        p_end : Pointer(UInt8),
+        plan : FieldPlan,
+      ) : Pointer(UInt8)
+        if plan.nullable_union?
+          bidx, p = read_union_branch_ptr(p, p_end)
+          return p if bidx == plan.null_branch_idx
+        end
+
+        case plan.kind
+        when FastFieldKind::Null
+          p
+        when FastFieldKind::Boolean
+          raise CodecError.new("Unexpected EOF skipping Avro boolean") if p >= p_end
+          p + 1
+        when FastFieldKind::Int32, FastFieldKind::Int64, FastFieldKind::Enum
+          _, p = read_uvarint64_ptr(p, p_end)
+          p
+        when FastFieldKind::Float32
+          raise CodecError.new("Unexpected EOF skipping Avro float") if p + 4 > p_end
+          p + 4
+        when FastFieldKind::Float64
+          raise CodecError.new("Unexpected EOF skipping Avro double") if p + 8 > p_end
+          p + 8
+        when FastFieldKind::String, FastFieldKind::Bytes, FastFieldKind::DecimalBytes
+          len64, p = read_zigzag_long_ptr(p, p_end)
+          raise CodecError.new("Negative Avro length while skipping: #{len64}") if len64 < 0
+          raise CodecError.new("Unexpected EOF skipping Avro bytes") if p + len64 > p_end
+          p + len64
+        when FastFieldKind::Fixed, FastFieldKind::DecimalFixed
+          fsz = plan.fixed_size
+          raise CodecError.new("Unexpected EOF skipping Avro fixed(#{fsz})") if p + fsz > p_end
+          p + fsz
+        else
+          rem = (p_end - p).to_i32
+          mem = IO::Memory.new(Bytes.new(p, rem), writable: false)
+          BinaryDecoder.skip(mem, plan.schema)
+          p + mem.pos
+        end
+      end
+
+      private def build_batch(builders : ::Array(DirectColumnBuilder), row_count : Int32) : Columnar::RecordBatch
+        cols = ::Array(Columnar::ColumnArray).new(builders.size)
         begin
-          appenders.each { |a| cols << a.finish }
+          builders.each { |b| cols << b.finish(row_count) }
           Columnar::RecordBatch.new(@output_schema, cols, row_count, nil)
         rescue ex
           cols.each(&.release)
-          appenders.each(&.release)
+          builders.each(&.release)
           raise ex
         end
       end

@@ -298,6 +298,20 @@ describe Querious::Avro do
       expect_raises(AV::CodecError, /CRC32 mismatch/) do
         AV::SnappyCodec.decompress_avro_block(corrupted)
       end
+
+      # Edge cases for pointer-based Snappy block codec (empty, offset=1 memset, overlap, long match, random)
+      [
+        Bytes.empty,
+        "x".to_slice,
+        ("Z" * 4096).to_slice,
+        ("xy" * 2048).to_slice,
+        ("xyz" * 1500).to_slice,
+        ("abcdefgh" * 1000).to_slice,
+        Bytes.new(8192) { |i| ((i.to_u32 &* 2654435761_u32) >> 24).to_u8 },
+      ].each do |sample|
+        blk = AV::SnappyCodec.compress_avro_block(sample)
+        AV::SnappyCodec.decompress_avro_block(blk).should eq(sample)
+      end
     end
   end
 
@@ -425,6 +439,13 @@ describe Querious::Avro do
           b0[0].as(C::Int64Array)[5].should eq(5_i64)
           b0[1].as(C::Int32Array)[0].should be_nil
           b0[1].as(C::Int32Array)[1].should eq(10)
+          b0[2].as(C::Float32Array)[0].should be_nil
+          b0[2].as(C::Float32Array)[1].should eq(0.5_f32)
+          b0[3].as(C::Float64Array)[0].should be_nil
+          b0[3].as(C::Float64Array)[1].should eq(1.25_f64)
+          b0[4].as(C::BooleanArray)[0].should be_nil
+          b0[4].as(C::BooleanArray)[1].should eq(false)
+          b0[4].as(C::BooleanArray)[2].should eq(true)
           b0[5].as(C::Utf8ViewArray)[1].should eq("item-number-1-long-value")
           b0[6].as(C::BinaryViewArray)[1].should eq(Bytes[1_u8, 2_u8, 0xAA_u8])
           b0[7].as(C::Int32Array)[1].should eq(19_001)

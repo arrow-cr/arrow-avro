@@ -91,6 +91,8 @@ module Querious
       @io : IO
       @block_buf : IO::Memory
       @block_count : Int64 = 0_i64
+      @snappy_ht : Slice(Int32)? = nil
+      @snappy_buf : Bytes = Bytes.empty
 
       def initialize(
         @io : IO,
@@ -150,7 +152,7 @@ module Querious
         raise CodecError.new("OcfWriter is already closed") if @closed
         return if object_count == 0_i64
         flush_block if @block_count > 0_i64
-        compressed = @codec.compress(uncompressed_payload)
+        compressed = compress_block(uncompressed_payload)
         BinaryEncoder.write_zigzag_long(@io, object_count)
         BinaryEncoder.write_zigzag_long(@io, compressed.size.to_i64)
         @io.write(compressed) unless compressed.empty?
@@ -161,13 +163,29 @@ module Querious
       def flush_block : Nil
         return if @block_count == 0_i64
         uncompressed = @block_buf.to_slice
-        compressed = @codec.compress(uncompressed)
+        compressed = compress_block(uncompressed)
         BinaryEncoder.write_zigzag_long(@io, @block_count)
         BinaryEncoder.write_zigzag_long(@io, compressed.size.to_i64)
         @io.write(compressed) unless compressed.empty?
         @io.write(@sync_marker)
         @block_buf.clear
         @block_count = 0_i64
+      end
+
+      private def compress_block(uncompressed : Bytes) : Bytes
+        if @codec.snappy?
+          needed = SnappyCodec.max_compressed_length(uncompressed.size) + 4
+          if @snappy_buf.size < needed
+            @snappy_buf = Bytes.new(Math.max(needed, @snappy_buf.size * 2))
+          end
+          ht = @snappy_ht ||= Slice(Int32).new(SnappyCodec::HASH_SIZE, -1)
+          written = SnappyCodec.compress_into(uncompressed, @snappy_buf.to_unsafe, ht)
+          crc = Digest::CRC32.checksum(uncompressed)
+          IO::ByteFormat::BigEndian.encode(crc, @snappy_buf[written, 4])
+          @snappy_buf[0, written + 4]
+        else
+          @codec.compress(uncompressed)
+        end
       end
 
       def close : Nil
@@ -200,6 +218,8 @@ module Querious
       getter sync_marker : Bytes
 
       @io : IO
+      @comp_scratch : Bytes = Bytes.empty
+      @decomp_scratch : Bytes = Bytes.empty
 
       def initialize(@io : IO, @reader_schema : Schema? = nil)
         magic = Bytes.new(4)
@@ -248,6 +268,51 @@ module Querious
       # Reads the next data block, decompresses it, and verifies the trailing sync marker.
       # Returns `nil` at EOF.
       def next_block : OcfBlock?
+        res = read_raw_block_header_and_compressed(reuse_comp_buf: !@codec.null?)
+        return nil unless res
+        object_count, compressed = res
+        payload = @codec.decompress(compressed)
+        OcfBlock.new(object_count, payload)
+      end
+
+      # Streams blocks yielding `{object_count, decompressed_payload}` where `payload`
+      # may reference an internal reusable scratch buffer (valid only during the block yield).
+      def each_block_scratch(& : Int64, Bytes ->) : Nil
+        while res = read_raw_block_header_and_compressed(reuse_comp_buf: true)
+          object_count, compressed = res
+          payload = if @codec.snappy?
+                      decompress_snappy_scratch(compressed)
+                    else
+                      @codec.decompress(compressed)
+                    end
+          yield object_count, payload
+        end
+      end
+
+      private def decompress_snappy_scratch(block : Bytes) : Bytes
+        raise CodecError.new("Truncated Avro Snappy block (missing 4-byte CRC32)") if block.size < 4
+        payload = block[0, block.size - 4]
+        expected_crc = IO::ByteFormat::BigEndian.decode(UInt32, block[block.size - 4, 4])
+        ulen = SnappyCodec.uncompressed_length(payload)
+        uncompressed = if ulen == 0
+                         Bytes.empty
+                       else
+                         if @decomp_scratch.size < ulen
+                           @decomp_scratch = Bytes.new(Math.max(ulen, @decomp_scratch.size * 2))
+                         end
+                         written = SnappyCodec.decompress_into(payload, @decomp_scratch.to_unsafe, ulen)
+                         @decomp_scratch[0, written]
+                       end
+        actual_crc = Digest::CRC32.checksum(uncompressed)
+        unless actual_crc == expected_crc
+          raise CodecError.new(
+            "Avro Snappy CRC32 mismatch: expected 0x#{expected_crc.to_s(16)}, got 0x#{actual_crc.to_s(16)}"
+          )
+        end
+        uncompressed
+      end
+
+      private def read_raw_block_header_and_compressed(reuse_comp_buf : Bool) : {Int64, Bytes}?
         first_byte = @io.read_byte
         return nil unless first_byte
 
@@ -268,26 +333,59 @@ module Querious
 
         byte_count = BinaryDecoder.read_zigzag_long(@io)
         raise CodecError.new("Invalid negative OCF block byte_count: #{byte_count}") if byte_count < 0
+        bc = byte_count.to_i32
 
-        compressed = Bytes.new(byte_count.to_i32)
-        begin
-          @io.read_fully(compressed) if byte_count > 0
-        rescue IO::EOFError
-          raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
+        if (mem = @io).is_a?(IO::Memory)
+          pos = mem.pos
+          if pos + bc > mem.bytesize
+            raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
+          end
+          compressed = bc > 0 ? Bytes.new(mem.buffer + pos, bc) : Bytes.empty
+          pos += bc
+          if pos + SYNC_SIZE > mem.bytesize
+            raise CodecError.new("Unexpected EOF reading OCF block sync marker")
+          end
+          if LibC.memcmp((mem.buffer + pos).as(Void*), @sync_marker.to_unsafe.as(Void*), SYNC_SIZE.to_u64) != 0
+            raise CodecError.new("Avro OCF sync marker mismatch")
+          end
+          mem.pos = pos + SYNC_SIZE
+          return {object_count, compressed}
         end
 
-        sync = Bytes.new(SYNC_SIZE)
+        compressed = if bc == 0
+                       Bytes.empty
+                     elsif reuse_comp_buf
+                       if @comp_scratch.size < bc
+                         @comp_scratch = Bytes.new(Math.max(bc, @comp_scratch.size * 2))
+                       end
+                       slice = @comp_scratch[0, bc]
+                       begin
+                         @io.read_fully(slice)
+                       rescue IO::EOFError
+                         raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
+                       end
+                       slice
+                     else
+                       buf = Bytes.new(bc)
+                       begin
+                         @io.read_fully(buf)
+                       rescue IO::EOFError
+                         raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
+                       end
+                       buf
+                     end
+
+        sync = uninitialized StaticArray(UInt8, 16)
         begin
-          @io.read_fully(sync)
+          @io.read_fully(sync.to_slice)
         rescue IO::EOFError
           raise CodecError.new("Unexpected EOF reading OCF block sync marker")
         end
-        unless sync == @sync_marker
+        if LibC.memcmp(sync.to_unsafe.as(Void*), @sync_marker.to_unsafe.as(Void*), SYNC_SIZE.to_u64) != 0
           raise CodecError.new("Avro OCF sync marker mismatch")
         end
 
-        payload = @codec.decompress(compressed)
-        OcfBlock.new(object_count, payload)
+        {object_count, compressed}
       end
 
       def each_block(& : OcfBlock ->) : Nil
