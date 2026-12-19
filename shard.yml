@@ -1,0 +1,24 @@
+name: querious-avro
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal Apache Avro 1.11 binary codec, Object Container File (OCF) reader/writer
+  (null, deflate, snappy+CRC32C), Confluent Schema Registry wire framing, Arrow RecordBatch
+  conversion, AvroTableProvider, and Apache Iceberg v2 binary Avro manifest codecs.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-columnar:
+    github: querious-cr/columnar
+    branch: main
+  querious-engine:
+    github: querious-cr/engine
+    branch: main
+  object-store:
+    github: querious-cr/object-store
+    branch: main
