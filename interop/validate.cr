@@ -264,6 +264,10 @@ begin
   end
 
   # Direction 2: Crystal -> DuckDB CLI read_avro
+  ic, _iout, ierr = run_cmd(duckdb, ["-c", "INSTALL avro;"])
+  if ic != 0
+    errors << "DuckDB INSTALL avro failed (exit=#{ic}, err=#{ierr.strip})"
+  end
   expected_id_sum = ids.sum
   expected_non_null_scores = scores.count { |s| !s.nil? }
   ["crystal_null.avro", "crystal_deflate.avro", "crystal_snappy.avro"].each do |fname|
