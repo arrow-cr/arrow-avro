@@ -6,7 +6,7 @@ authors:
 
 description: |
   Pure-Crystal Apache Avro 1.11 binary codec, Object Container File (OCF) reader/writer
-  (null, deflate, snappy+CRC32C), Confluent Schema Registry wire framing, Arrow RecordBatch
+  (null, deflate, snappy+CRC32), Confluent Schema Registry wire framing, Arrow RecordBatch
   conversion, AvroTableProvider, and Apache Iceberg v2 binary Avro manifest codecs.
 
 crystal: '>= 1.22.0'

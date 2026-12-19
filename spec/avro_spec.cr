@@ -280,10 +280,14 @@ describe Querious::Avro do
       end
     end
 
-    it "validates Snappy CRC32C checksums and rejects corrupted blocks" do
+    it "validates Snappy IEEE CRC32 checksums and rejects corrupted blocks" do
+      # Standard IEEE CRC32 check vector: "123456789" -> 0xCBF43926
+      check_block = AV::SnappyCodec.compress_avro_block("123456789".to_slice)
+      IO::ByteFormat::BigEndian.decode(UInt32, check_block[check_block.size - 4, 4]).should eq(0xCBF43926_u32)
+
       payload = ("querious-avro-snappy-checksum-test-" * 20).to_slice
       block = AV::SnappyCodec.compress_avro_block(payload)
-      expected_crc = AV::Crc32c.checksum(payload)
+      expected_crc = Digest::CRC32.checksum(payload)
       actual_crc = IO::ByteFormat::BigEndian.decode(UInt32, block[block.size - 4, 4])
       actual_crc.should eq(expected_crc)
 
@@ -291,7 +295,7 @@ describe Querious::Avro do
 
       corrupted = block.dup
       corrupted[corrupted.size - 1] ^= 0xFF_u8
-      expect_raises(AV::CodecError, /CRC32C mismatch/) do
+      expect_raises(AV::CodecError, /CRC32 mismatch/) do
         AV::SnappyCodec.decompress_avro_block(corrupted)
       end
     end

@@ -1,35 +1,10 @@
+require "digest/crc32"
+
 module Querious
   module Avro
-    # Pure-Crystal CRC32C (Castagnoli polynomial 0x82F63B78) checksum.
-    module Crc32c
-      extend self
-
-      POLY = 0x82F63B78_u32
-
-      TABLE = StaticArray(UInt32, 256).new do |i|
-        crc = i.to_u32
-        8.times do
-          crc = (crc & 1_u32) != 0_u32 ? ((crc >> 1) ^ POLY) : (crc >> 1)
-        end
-        crc
-      end
-
-      def checksum(data : Bytes) : UInt32
-        crc = 0xFFFFFFFF_u32
-        ptr = data.to_unsafe
-        i = 0
-        n = data.size
-        while i < n
-          crc = TABLE[(crc ^ ptr[i].to_u32) & 0xFF_u32] ^ (crc >> 8)
-          i += 1
-        end
-        crc ^ 0xFFFFFFFF_u32
-      end
-    end
-
     # Pure-Crystal Google Snappy block compressor/decompressor with Avro OCF
-    # framing (compressed Snappy block followed by big-endian 4-byte CRC32C of
-    # the uncompressed payload).
+    # framing (compressed Snappy block followed by big-endian 4-byte IEEE CRC32
+    # of the uncompressed payload per Apache Avro 1.11 specification).
     module SnappyCodec
       extend self
 
@@ -39,7 +14,7 @@ module Querious
 
       def compress_avro_block(uncompressed : Bytes) : Bytes
         compressed = compress(uncompressed)
-        crc = Crc32c.checksum(uncompressed)
+        crc = Digest::CRC32.checksum(uncompressed)
         result = Bytes.new(compressed.size + 4)
         compressed.copy_to(result) if compressed.size > 0
         IO::ByteFormat::BigEndian.encode(crc, result[compressed.size, 4])
@@ -47,14 +22,14 @@ module Querious
       end
 
       def decompress_avro_block(block : Bytes) : Bytes
-        raise CodecError.new("Truncated Avro Snappy block (missing 4-byte CRC32C)") if block.size < 4
+        raise CodecError.new("Truncated Avro Snappy block (missing 4-byte CRC32)") if block.size < 4
         payload = block[0, block.size - 4]
         expected_crc = IO::ByteFormat::BigEndian.decode(UInt32, block[block.size - 4, 4])
         uncompressed = decompress(payload)
-        actual_crc = Crc32c.checksum(uncompressed)
+        actual_crc = Digest::CRC32.checksum(uncompressed)
         unless actual_crc == expected_crc
           raise CodecError.new(
-            "Avro Snappy CRC32C mismatch: expected 0x#{expected_crc.to_s(16)}, got 0x#{actual_crc.to_s(16)}"
+            "Avro Snappy CRC32 mismatch: expected 0x#{expected_crc.to_s(16)}, got 0x#{actual_crc.to_s(16)}"
           )
         end
         uncompressed
