@@ -1,25 +1,25 @@
-require "querious-columnar"
+require "arrow-array"
 require "object-store"
 require "./ocf"
 
-module Querious
+module Arrow
   module Avro
-    # Maps between Avro 1.11 `Record` schemas and `Querious::Columnar::Schema`.
+    # Maps between Avro 1.11 `Record` schemas and `Arrow::Schema`.
     module ArrowSchemaMapper
       extend self
 
-      def to_arrow(avro_schema : Schema) : Columnar::Schema
+      def to_arrow(avro_schema : Schema) : Arrow::Schema
         unless avro_schema.kind.record?
           raise SchemaError.new("Arrow conversion requires a top-level Avro record schema, got #{avro_schema.kind}")
         end
         fields = avro_schema.fields.map do |f|
           dt, nullable = avro_type_to_arrow(f.schema)
-          Columnar::Field.new(f.name, dt, nullable: nullable)
+          Arrow::Field.new(f.name, dt, nullable: nullable)
         end
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
 
-      def avro_type_to_arrow(schema : Schema) : {Columnar::DataType, Bool}
+      def avro_type_to_arrow(schema : Schema) : {Arrow::DataType, Bool}
         if schema.nullable_union?
           inner = schema.non_null_branch.not_nil!
           dt, _ = avro_type_to_arrow(inner)
@@ -28,51 +28,51 @@ module Querious
 
         case schema.kind
         when .null?
-          {Columnar::DataType.null, true}
+          {Arrow::DataType.null, true}
         when .boolean?
-          {Columnar::DataType.boolean, false}
+          {Arrow::DataType.boolean, false}
         when .int?
           if schema.logical_type == "date"
-            {Columnar::DataType.date32, false}
+            {Arrow::DataType.date32, false}
           else
-            {Columnar::DataType.int32, false}
+            {Arrow::DataType.int32, false}
           end
         when .long?
           case schema.logical_type
           when "timestamp-millis"
-            {Columnar::DataType.timestamp(Columnar::TimeUnit::Millisecond, "UTC"), false}
+            {Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond, "UTC"), false}
           when "timestamp-micros"
-            {Columnar::DataType.timestamp(Columnar::TimeUnit::Microsecond, "UTC"), false}
+            {Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond, "UTC"), false}
           when "timestamp-nanos"
-            {Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond, "UTC"), false}
+            {Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), false}
           else
-            {Columnar::DataType.int64, false}
+            {Arrow::DataType.int64, false}
           end
         when .float?
-          {Columnar::DataType.float32, false}
+          {Arrow::DataType.float32, false}
         when .double?
-          {Columnar::DataType.float64, false}
+          {Arrow::DataType.float64, false}
         when .string?, .enum?
-          {Columnar::DataType.utf8_view, false}
+          {Arrow::DataType.utf8_view, false}
         when .bytes?, .fixed?
           if schema.logical_type == "decimal"
             prec = schema.precision || 38
             scale = schema.scale || 0
-            {Columnar::DataType.decimal128(prec, scale), false}
+            {Arrow::DataType.decimal128(prec, scale), false}
           else
-            {Columnar::DataType.binary_view, false}
+            {Arrow::DataType.binary_view, false}
           end
         when .union?
           # Multi-branch union: fall back to string representation or nullable if contains null
           nullable = schema.branches.any?(&.kind.null?)
-          {Columnar::DataType.utf8_view, nullable}
+          {Arrow::DataType.utf8_view, nullable}
         else
           # Nested record/array/map serialized to JSON string if flattened into Arrow
-          {Columnar::DataType.utf8_view, false}
+          {Arrow::DataType.utf8_view, false}
         end
       end
 
-      def from_arrow(arrow_schema : Columnar::Schema, record_name : ::String = "record", namespace : ::String? = nil) : Schema
+      def from_arrow(arrow_schema : Arrow::Schema, record_name : ::String = "record", namespace : ::String? = nil) : Schema
         fields = arrow_schema.fields.map do |f|
           base = arrow_type_to_avro(f.data_type)
           if f.nullable? && !base.kind.null?
@@ -84,7 +84,7 @@ module Querious
         Schema.record(record_name, fields, namespace: namespace)
       end
 
-      def arrow_type_to_avro(dt : Columnar::DataType) : Schema
+      def arrow_type_to_avro(dt : Arrow::DataType) : Schema
         case dt.kind
         when .null?
           Schema.null
@@ -105,7 +105,7 @@ module Querious
         when .date32?
           Schema.date
         when .timestamp?
-          case dt.time_unit || Columnar::TimeUnit::Microsecond
+          case dt.time_unit || Arrow::TimeUnit::Microsecond
           when .millisecond?
             Schema.timestamp_millis
           when .microsecond?
@@ -166,50 +166,50 @@ module Querious
     private class DirectColumnBuilder
       DATA_BLOCK_SIZE = 64 * 1024
 
-      getter data_type : Columnar::DataType
+      getter data_type : Arrow::DataType
       getter? has_validity : Bool
 
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
       @cap : Int32
       @null_count : Int32 = 0
-      @val_buf : Columnar::AlignedBuffer? = nil
+      @val_buf : Arrow::AlignedBuffer? = nil
       @val_ptr : Pointer(UInt8) = Pointer(UInt8).null
 
-      @bool_buf : Columnar::AlignedBuffer? = nil
+      @bool_buf : Arrow::AlignedBuffer? = nil
       @bool_ptr : Pointer(UInt8) = Pointer(UInt8).null
-      @i32_buf : Columnar::AlignedBuffer? = nil
+      @i32_buf : Arrow::AlignedBuffer? = nil
       @i32_ptr : Pointer(Int32) = Pointer(Int32).null
-      @i64_buf : Columnar::AlignedBuffer? = nil
+      @i64_buf : Arrow::AlignedBuffer? = nil
       @i64_ptr : Pointer(Int64) = Pointer(Int64).null
-      @f32_buf : Columnar::AlignedBuffer? = nil
+      @f32_buf : Arrow::AlignedBuffer? = nil
       @f32_ptr : Pointer(Float32) = Pointer(Float32).null
-      @f64_buf : Columnar::AlignedBuffer? = nil
+      @f64_buf : Arrow::AlignedBuffer? = nil
       @f64_ptr : Pointer(Float64) = Pointer(Float64).null
-      @dec_buf : Columnar::AlignedBuffer? = nil
+      @dec_buf : Arrow::AlignedBuffer? = nil
       @dec_ptr : Pointer(Int128) = Pointer(Int128).null
 
-      @views_buf : Columnar::AlignedBuffer? = nil
-      @views_ptr : Pointer(Columnar::StringView) = Pointer(Columnar::StringView).null
-      @data_bufs : ::Array(Columnar::AlignedBuffer) = [] of Columnar::AlignedBuffer
-      @cur_data_buf : Columnar::AlignedBuffer? = nil
+      @views_buf : Arrow::AlignedBuffer? = nil
+      @views_ptr : Pointer(Arrow::StringView) = Pointer(Arrow::StringView).null
+      @data_bufs : ::Array(Arrow::AlignedBuffer) = [] of Arrow::AlignedBuffer
+      @cur_data_buf : Arrow::AlignedBuffer? = nil
       @cur_data_ptr : Pointer(UInt8) = Pointer(UInt8).null
       @cur_data_off : Int32 = 0
       @cur_data_cap : Int32 = 0
       @is_binary : Bool = false
 
       def initialize(
-        @data_type : Columnar::DataType,
+        @data_type : Arrow::DataType,
         nullable : Bool,
         capacity : Int32,
-        @pool : Columnar::MemoryPool,
+        @pool : Arrow::MemoryPool,
       )
         @cap = Math.max(capacity, 1)
         @has_validity = nullable && !@data_type.kind.null?
 
         begin
           if @has_validity
-            words = Columnar::ValidityBitmap.words_for_bits(@cap)
-            vb = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: @pool, zero: true)
+            words = Arrow::ValidityBitmap.words_for_bits(@cap)
+            vb = Arrow::AlignedBuffer.allocate(words.to_i64 * 8, pool: @pool, zero: true)
             @val_buf = vb
             @val_ptr = vb.data_ptr
           end
@@ -218,39 +218,39 @@ module Querious
           when .null?
             # No value buffer needed
           when .boolean?
-            words = Columnar::ValidityBitmap.words_for_bits(@cap)
-            b = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: @pool, zero: true)
+            words = Arrow::ValidityBitmap.words_for_bits(@cap)
+            b = Arrow::AlignedBuffer.allocate(words.to_i64 * 8, pool: @pool, zero: true)
             @bool_buf = b
             @bool_ptr = b.data_ptr
           when .int32?, .date32?
-            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int32), pool: @pool, zero: nullable)
+            b = Arrow::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int32), pool: @pool, zero: nullable)
             @i32_buf = b
             @i32_ptr = b.as_ptr(Int32)
           when .int64?, .timestamp?
-            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int64), pool: @pool, zero: nullable)
+            b = Arrow::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int64), pool: @pool, zero: nullable)
             @i64_buf = b
             @i64_ptr = b.as_ptr(Int64)
           when .float32?
-            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Float32), pool: @pool, zero: nullable)
+            b = Arrow::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Float32), pool: @pool, zero: nullable)
             @f32_buf = b
             @f32_ptr = b.as_ptr(Float32)
           when .float64?
-            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Float64), pool: @pool, zero: nullable)
+            b = Arrow::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Float64), pool: @pool, zero: nullable)
             @f64_buf = b
             @f64_ptr = b.as_ptr(Float64)
           when .decimal128?
-            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int128), pool: @pool, zero: nullable)
+            b = Arrow::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Int128), pool: @pool, zero: nullable)
             @dec_buf = b
             @dec_ptr = b.as_ptr(Int128)
           when .binary_view?
             @is_binary = true
-            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Columnar::StringView), pool: @pool, zero: false)
+            b = Arrow::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Arrow::StringView), pool: @pool, zero: false)
             @views_buf = b
-            @views_ptr = b.as_ptr(Columnar::StringView)
+            @views_ptr = b.as_ptr(Arrow::StringView)
           else
-            b = Columnar::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Columnar::StringView), pool: @pool, zero: false)
+            b = Arrow::AlignedBuffer.allocate(@cap.to_i64 * sizeof(Arrow::StringView), pool: @pool, zero: false)
             @views_buf = b
-            @views_ptr = b.as_ptr(Columnar::StringView)
+            @views_ptr = b.as_ptr(Arrow::StringView)
           end
         rescue ex
           release
@@ -264,9 +264,9 @@ module Querious
         new_cap = Math.max(@cap * 2, needed)
 
         if vb = @val_buf
-          new_words = Columnar::ValidityBitmap.words_for_bits(new_cap)
-          new_vb = Columnar::AlignedBuffer.allocate(new_words.to_i64 * 8, pool: @pool, zero: true)
-          old_bytes = Columnar::ValidityBitmap.bytes_for_bits(current_rows)
+          new_words = Arrow::ValidityBitmap.words_for_bits(new_cap)
+          new_vb = Arrow::AlignedBuffer.allocate(new_words.to_i64 * 8, pool: @pool, zero: true)
+          old_bytes = Arrow::ValidityBitmap.bytes_for_bits(current_rows)
           if old_bytes > 0
             Intrinsics.memcpy(new_vb.data_ptr.as(Void*), vb.data_ptr.as(Void*), old_bytes.to_u64, false)
           end
@@ -276,9 +276,9 @@ module Querious
         end
 
         if b = @bool_buf
-          new_words = Columnar::ValidityBitmap.words_for_bits(new_cap)
-          nb = Columnar::AlignedBuffer.allocate(new_words.to_i64 * 8, pool: @pool, zero: true)
-          old_bytes = Columnar::ValidityBitmap.bytes_for_bits(current_rows)
+          new_words = Arrow::ValidityBitmap.words_for_bits(new_cap)
+          nb = Arrow::AlignedBuffer.allocate(new_words.to_i64 * 8, pool: @pool, zero: true)
+          old_bytes = Arrow::ValidityBitmap.bytes_for_bits(current_rows)
           if old_bytes > 0
             Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), old_bytes.to_u64, false)
           end
@@ -286,41 +286,41 @@ module Querious
           @bool_buf = nb
           @bool_ptr = nb.data_ptr
         elsif b = @i32_buf
-          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: @has_validity)
+          nb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: @has_validity)
           Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Int32)).to_u64, false) if current_rows > 0
           b.release
           @i32_buf = nb
           @i32_ptr = nb.as_ptr(Int32)
         elsif b = @i64_buf
-          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: @has_validity)
+          nb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: @has_validity)
           Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Int64)).to_u64, false) if current_rows > 0
           b.release
           @i64_buf = nb
           @i64_ptr = nb.as_ptr(Int64)
         elsif b = @f32_buf
-          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Float32), pool: @pool, zero: @has_validity)
+          nb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Float32), pool: @pool, zero: @has_validity)
           Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Float32)).to_u64, false) if current_rows > 0
           b.release
           @f32_buf = nb
           @f32_ptr = nb.as_ptr(Float32)
         elsif b = @f64_buf
-          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Float64), pool: @pool, zero: @has_validity)
+          nb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Float64), pool: @pool, zero: @has_validity)
           Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Float64)).to_u64, false) if current_rows > 0
           b.release
           @f64_buf = nb
           @f64_ptr = nb.as_ptr(Float64)
         elsif b = @dec_buf
-          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int128), pool: @pool, zero: @has_validity)
+          nb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int128), pool: @pool, zero: @has_validity)
           Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Int128)).to_u64, false) if current_rows > 0
           b.release
           @dec_buf = nb
           @dec_ptr = nb.as_ptr(Int128)
         elsif b = @views_buf
-          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Columnar::StringView), pool: @pool, zero: false)
-          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Columnar::StringView)).to_u64, false) if current_rows > 0
+          nb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Arrow::StringView), pool: @pool, zero: false)
+          Intrinsics.memcpy(nb.data_ptr.as(Void*), b.data_ptr.as(Void*), (current_rows.to_i64 * sizeof(Arrow::StringView)).to_u64, false) if current_rows > 0
           b.release
           @views_buf = nb
-          @views_ptr = nb.as_ptr(Columnar::StringView)
+          @views_ptr = nb.as_ptr(Arrow::StringView)
         end
 
         @cap = new_cap
@@ -337,7 +337,7 @@ module Querious
       def set_null(row : Int32) : Nil
         @null_count += 1
         unless @views_ptr.null?
-          @views_ptr[row] = Columnar::StringView.new
+          @views_ptr[row] = Arrow::StringView.new
         end
       end
 
@@ -379,8 +379,8 @@ module Querious
 
       @[AlwaysInline]
       def set_bytes_ptr(row : Int32, src : Pointer(UInt8), len : Int32) : Nil
-        if len <= Columnar::StringView::INLINE_MAX_LEN
-          @views_ptr[row] = Columnar::StringView.make_inline(src, len)
+        if len <= Arrow::StringView::INLINE_MAX_LEN
+          @views_ptr[row] = Arrow::StringView.make_inline(src, len)
         else
           if @cur_data_off + len > @cur_data_cap
             rotate_data_block(len)
@@ -388,7 +388,7 @@ module Querious
           off = @cur_data_off
           Intrinsics.memcpy((@cur_data_ptr + off).as(Void*), src.as(Void*), len.to_u64, false)
           @cur_data_off = off + len
-          @views_ptr[row] = Columnar::StringView.make_outline(src, len, @data_bufs.size, off)
+          @views_ptr[row] = Arrow::StringView.make_outline(src, len, @data_bufs.size, off)
         end
         mark_valid(row)
       end
@@ -409,52 +409,52 @@ module Querious
           @cur_data_buf = nil
         end
         cap = Math.max(DATA_BLOCK_SIZE, needed)
-        nb = Columnar::AlignedBuffer.allocate(cap.to_i64, pool: @pool, zero: false)
+        nb = Arrow::AlignedBuffer.allocate(cap.to_i64, pool: @pool, zero: false)
         @cur_data_buf = nb
         @cur_data_ptr = nb.data_ptr
         @cur_data_off = 0
         @cur_data_cap = cap
       end
 
-      def finish(row_count : Int32) : Columnar::ColumnArray
-        validity : Columnar::ValidityBitmap? = nil
+      def finish(row_count : Int32) : Arrow::ColumnArray
+        validity : Arrow::ValidityBitmap? = nil
         if vb = @val_buf
           @val_buf = nil
           @val_ptr = Pointer(UInt8).null
           if @null_count == 0
             vb.release
           else
-            validity = Columnar::ValidityBitmap.new(vb, 0, row_count, @null_count)
+            validity = Arrow::ValidityBitmap.new(vb, 0, row_count, @null_count)
           end
         end
 
         if b = @bool_buf
           @bool_buf = nil
           @bool_ptr = Pointer(UInt8).null
-          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(b, 0, row_count), validity, row_count)
+          Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(b, 0, row_count), validity, row_count)
         elsif b = @i32_buf
           @i32_buf = nil
           @i32_ptr = Pointer(Int32).null
-          Columnar::Int32Array.new(trim_buf(b, row_count * sizeof(Int32)), row_count, validity, @data_type)
+          Arrow::Int32Array.new(trim_buf(b, row_count * sizeof(Int32)), row_count, validity, @data_type)
         elsif b = @i64_buf
           @i64_buf = nil
           @i64_ptr = Pointer(Int64).null
-          Columnar::Int64Array.new(trim_buf(b, row_count * sizeof(Int64)), row_count, validity, @data_type)
+          Arrow::Int64Array.new(trim_buf(b, row_count * sizeof(Int64)), row_count, validity, @data_type)
         elsif b = @f32_buf
           @f32_buf = nil
           @f32_ptr = Pointer(Float32).null
-          Columnar::Float32Array.new(trim_buf(b, row_count * sizeof(Float32)), row_count, validity, @data_type)
+          Arrow::Float32Array.new(trim_buf(b, row_count * sizeof(Float32)), row_count, validity, @data_type)
         elsif b = @f64_buf
           @f64_buf = nil
           @f64_ptr = Pointer(Float64).null
-          Columnar::Float64Array.new(trim_buf(b, row_count * sizeof(Float64)), row_count, validity, @data_type)
+          Arrow::Float64Array.new(trim_buf(b, row_count * sizeof(Float64)), row_count, validity, @data_type)
         elsif b = @dec_buf
           @dec_buf = nil
           @dec_ptr = Pointer(Int128).null
-          Columnar::Decimal128Array.new(trim_buf(b, row_count * sizeof(Int128)), row_count, validity, @data_type)
+          Arrow::Decimal128Array.new(trim_buf(b, row_count * sizeof(Int128)), row_count, validity, @data_type)
         elsif vb_views = @views_buf
           @views_buf = nil
-          @views_ptr = Pointer(Columnar::StringView).null
+          @views_ptr = Pointer(Arrow::StringView).null
           if cur = @cur_data_buf
             @cur_data_buf = nil
             @cur_data_ptr = Pointer(UInt8).null
@@ -469,21 +469,21 @@ module Querious
             end
           end
           blocks = @data_bufs
-          @data_bufs = [] of Columnar::AlignedBuffer
-          views = trim_buf(vb_views, row_count * sizeof(Columnar::StringView))
+          @data_bufs = [] of Arrow::AlignedBuffer
+          views = trim_buf(vb_views, row_count * sizeof(Arrow::StringView))
           if @is_binary
-            Columnar::BinaryViewArray.new(views, blocks, row_count, validity)
+            Arrow::BinaryViewArray.new(views, blocks, row_count, validity)
           else
-            Columnar::Utf8ViewArray.new(views, blocks, row_count, validity)
+            Arrow::Utf8ViewArray.new(views, blocks, row_count, validity)
           end
         else
           validity.try(&.release)
-          Columnar::NullColumnArray.new(row_count)
+          Arrow::NullColumnArray.new(row_count)
         end
       end
 
       @[AlwaysInline]
-      private def trim_buf(buf : Columnar::AlignedBuffer, exact_bytes : Int32) : Columnar::AlignedBuffer
+      private def trim_buf(buf : Arrow::AlignedBuffer, exact_bytes : Int32) : Arrow::AlignedBuffer
         if exact_bytes.to_i64 < buf.byte_length
           sliced = buf.slice(0, exact_bytes)
           buf.release
@@ -531,7 +531,7 @@ module Querious
         end
         if b = @views_buf
           @views_buf = nil
-          @views_ptr = Pointer(Columnar::StringView).null
+          @views_ptr = Pointer(Arrow::StringView).null
           b.release
         end
         if b = @cur_data_buf
@@ -544,9 +544,9 @@ module Querious
       end
     end
 
-    # Writes `Querious::Columnar::RecordBatch`es to Avro OCF bytes, `IO`, or `ObjectStore`.
+    # Writes `Arrow::RecordBatch`es to Avro OCF bytes, `IO`, or `ObjectStore`.
     class AvroWriter
-      getter arrow_schema : Columnar::Schema
+      getter arrow_schema : Arrow::Schema
       getter avro_schema : Schema
       getter codec : OcfCodec
       getter rows_written : Int64 = 0_i64
@@ -559,7 +559,7 @@ module Querious
 
       def initialize(
         io : IO,
-        @arrow_schema : Columnar::Schema,
+        @arrow_schema : Arrow::Schema,
         @codec : OcfCodec = OcfCodec::Deflate,
         avro_schema : Schema? = nil,
         @block_rows : Int32 = 4096,
@@ -580,7 +580,7 @@ module Querious
         end
       end
 
-      def write_batch(batch : Columnar::RecordBatch) : Int64
+      def write_batch(batch : Arrow::RecordBatch) : Int64
         n_rows = batch.row_count
         return 0_i64 if n_rows == 0
 
@@ -639,8 +639,8 @@ module Querious
       end
 
       def self.write_batches(
-        batches : ::Array(Columnar::RecordBatch),
-        schema : Columnar::Schema,
+        batches : ::Array(Arrow::RecordBatch),
+        schema : Arrow::Schema,
         codec : OcfCodec = OcfCodec::Deflate,
         block_rows : Int32 = 4096,
       ) : Bytes
@@ -657,8 +657,8 @@ module Querious
       def self.write_to_store(
         store : ::ObjectStore,
         path : ::String,
-        batches : ::Array(Columnar::RecordBatch),
-        schema : Columnar::Schema,
+        batches : ::Array(Arrow::RecordBatch),
+        schema : Arrow::Schema,
         codec : OcfCodec = OcfCodec::Deflate,
         block_rows : Int32 = 4096,
       ) : Int64
@@ -711,35 +711,35 @@ module Querious
       end
 
       @[AlwaysInline]
-      private def write_column_value_raw(col : Columnar::ColumnArray, row : Int32, avro_s : Schema) : Nil
+      private def write_column_value_raw(col : Arrow::ColumnArray, row : Int32, avro_s : Schema) : Nil
         case col
-        when Columnar::NullColumnArray
+        when Arrow::NullColumnArray
           nil
-        when Columnar::BooleanArray
+        when Arrow::BooleanArray
           ensure_raw_space(1)
           @raw_buf.to_unsafe[@raw_pos] = col.raw_value(row) ? 1_u8 : 0_u8
           @raw_pos += 1
-        when Columnar::Int8Array
+        when Arrow::Int8Array
           write_zigzag_int_raw(col.raw_value(row).to_i32)
-        when Columnar::Int16Array
+        when Arrow::Int16Array
           write_zigzag_int_raw(col.raw_value(row).to_i32)
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           if avro_s.kind.long?
             write_zigzag_long_raw(col.raw_value(row).to_i64)
           else
             write_zigzag_int_raw(col.raw_value(row))
           end
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           write_zigzag_long_raw(col.raw_value(row))
-        when Columnar::UInt8Array
+        when Arrow::UInt8Array
           write_zigzag_int_raw(col.raw_value(row).to_i32)
-        when Columnar::UInt16Array
+        when Arrow::UInt16Array
           write_zigzag_int_raw(col.raw_value(row).to_i32)
-        when Columnar::UInt32Array
+        when Arrow::UInt32Array
           write_zigzag_long_raw(col.raw_value(row).to_i64)
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           write_zigzag_long_raw(col.raw_value(row).to_i64!)
-        when Columnar::Float32Array
+        when Arrow::Float32Array
           ensure_raw_space(4)
           f32_v : Float32 = col.raw_value(row)
           {% if flag?(:big_endian) %}
@@ -748,7 +748,7 @@ module Querious
             Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), pointerof(f32_v).as(Void*), 4_u64, false)
           {% end %}
           @raw_pos += 4
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           ensure_raw_space(8)
           f64_v : Float64 = col.raw_value(row)
           {% if flag?(:big_endian) %}
@@ -757,7 +757,7 @@ module Querious
             Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), pointerof(f64_v).as(Void*), 8_u64, false)
           {% end %}
           @raw_pos += 8
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           raw = col.raw_bytes(row)
           write_zigzag_long_raw(raw.size.to_i64)
           unless raw.empty?
@@ -765,7 +765,7 @@ module Querious
             Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false)
             @raw_pos += raw.size
           end
-        when Columnar::BinaryViewArray
+        when Arrow::BinaryViewArray
           raw = col.raw_bytes(row)
           unless avro_s.kind.fixed?
             write_zigzag_long_raw(raw.size.to_i64)
@@ -775,7 +775,7 @@ module Querious
             Intrinsics.memcpy((@raw_buf.to_unsafe + @raw_pos).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false)
             @raw_pos += raw.size
           end
-        when Columnar::Decimal128Array
+        when Arrow::Decimal128Array
           unscaled = col.values_ptr[row]
           bytes = avro_s.kind.fixed? ? LogicalTypes.encode_decimal(unscaled, fixed_size: avro_s.fixed_size) : LogicalTypes.encode_decimal(unscaled)
           unless avro_s.kind.fixed?
@@ -792,25 +792,25 @@ module Querious
       end
     end
 
-    # Streams Avro OCF data into `Querious::Columnar::RecordBatch`es using direct
+    # Streams Avro OCF data into `Arrow::RecordBatch`es using direct
     # `Pointer(UInt8)` decoding into pre-sized `AlignedBuffer` / `Utf8ViewArray` builders,
     # with true projection pushdown (non-projected fields skipped directly via pointer
     # arithmetic) and deterministic `MemoryPool` cleanup.
     class AvroBatchReader
       getter avro_schema : Schema
-      getter full_schema : Columnar::Schema
-      getter output_schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter output_schema : Arrow::Schema
       getter projection : ::Array(Int32)?
 
       @ocf : OcfReader
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
       @batch_size : Int32
       @proj_indices : ::Array(Int32)
       @field_plans : ::Array(FieldPlan)
 
       def initialize(
         io : IO,
-        @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @projection : ::Array(Int32)? = nil,
         @batch_size : Int32 = 8192,
       )
@@ -859,7 +859,7 @@ module Querious
         end
       end
 
-      def each_batch(fetch : Int64? = nil, & : Columnar::RecordBatch ->) : Nil
+      def each_batch(fetch : Int64? = nil, & : Arrow::RecordBatch ->) : Nil
         emitted = 0_i64
         plans = @field_plans
         n_fields = plans.size
@@ -946,8 +946,8 @@ module Querious
         end
       end
 
-      def read_all(fetch : Int64? = nil) : ::Array(Columnar::RecordBatch)
-        batches = [] of Columnar::RecordBatch
+      def read_all(fetch : Int64? = nil) : ::Array(Arrow::RecordBatch)
+        batches = [] of Arrow::RecordBatch
         begin
           each_batch(fetch: fetch) { |b| batches << b }
           batches
@@ -1155,11 +1155,11 @@ module Querious
         end
       end
 
-      private def build_batch(builders : ::Array(DirectColumnBuilder), row_count : Int32) : Columnar::RecordBatch
-        cols = ::Array(Columnar::ColumnArray).new(builders.size)
+      private def build_batch(builders : ::Array(DirectColumnBuilder), row_count : Int32) : Arrow::RecordBatch
+        cols = ::Array(Arrow::ColumnArray).new(builders.size)
         begin
           builders.each { |b| cols << b.finish(row_count) }
-          Columnar::RecordBatch.new(@output_schema, cols, row_count, nil)
+          Arrow::RecordBatch.new(@output_schema, cols, row_count, nil)
         rescue ex
           cols.each(&.release)
           builders.each(&.release)

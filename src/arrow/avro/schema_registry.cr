@@ -1,8 +1,9 @@
 require "http/client"
 require "json"
+require "sync"
 require "./codec"
 
-module Querious
+module Arrow
   module Avro
     class SchemaRegistryError < Error
     end
@@ -18,21 +19,21 @@ module Querious
     class InMemorySchemaRegistryClient
       include SchemaRegistryClient
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @next_id : Int32 = 1
       @schemas_by_id = {} of Int32 => Schema
       @json_to_id = {} of ::String => Int32
       @subjects = {} of ::String => ::Array(Int32)
 
       def get_schema_by_id(id : Int32) : Schema
-        @mutex.synchronize do
+        @mutex.read do
           @schemas_by_id[id]? || raise SchemaRegistryError.new("Schema ID #{id} not found in registry")
         end
       end
 
       def register_schema(subject : ::String, schema : Schema) : Int32
         canonical = schema.to_json
-        @mutex.synchronize do
+        @mutex.write do
           id = if existing = @json_to_id[canonical]?
                  existing
                else
@@ -49,7 +50,7 @@ module Querious
       end
 
       def get_latest_schema(subject : ::String) : {Int32, Schema}
-        @mutex.synchronize do
+        @mutex.read do
           versions = @subjects[subject]?
           if versions.nil? || versions.empty?
             raise SchemaRegistryError.new("Subject #{subject.inspect} not found in registry")
@@ -60,7 +61,7 @@ module Querious
       end
 
       def subjects : ::Array(::String)
-        @mutex.synchronize { @subjects.keys.sort! }
+        @mutex.read { @subjects.keys.sort! }
       end
     end
 
@@ -74,7 +75,7 @@ module Querious
 
       getter base_url : ::String
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @cache = {} of Int32 => Schema
       @headers : HTTP::Headers
 
@@ -85,7 +86,7 @@ module Querious
       end
 
       def get_schema_by_id(id : Int32) : Schema
-        if cached = @mutex.synchronize { @cache[id]? }
+        if cached = @mutex.read { @cache[id]? }
           return cached
         end
         resp = HTTP::Client.get("#{@base_url}/schemas/ids/#{id}", headers: @headers)
@@ -96,7 +97,7 @@ module Querious
         schema_str = parsed["schema"]?.try(&.as_s?) ||
                      raise SchemaRegistryError.new("Registry response missing \"schema\" field")
         schema = Schema.parse(schema_str)
-        @mutex.synchronize { @cache[id] = schema }
+        @mutex.write { @cache[id] = schema }
         schema
       end
 
@@ -115,7 +116,7 @@ module Querious
         parsed = JSON.parse(resp.body)
         id = parsed["id"]?.try(&.as_i?) ||
              raise SchemaRegistryError.new("Registry response missing \"id\" field")
-        @mutex.synchronize { @cache[id] = schema }
+        @mutex.write { @cache[id] = schema }
         id
       end
 
@@ -130,7 +131,7 @@ module Querious
         schema_str = parsed["schema"]?.try(&.as_s?) ||
                      raise SchemaRegistryError.new("Registry response missing \"schema\" field")
         schema = Schema.parse(schema_str)
-        @mutex.synchronize { @cache[id] = schema }
+        @mutex.write { @cache[id] = schema }
         {id, schema}
       end
     end

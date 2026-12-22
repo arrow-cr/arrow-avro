@@ -1,6 +1,6 @@
 require "digest/crc32"
 
-module Querious
+module Arrow
   module Avro
     # Pure-Crystal Google Snappy block compressor/decompressor with Avro OCF
     # framing (compressed Snappy block followed by big-endian 4-byte IEEE CRC32

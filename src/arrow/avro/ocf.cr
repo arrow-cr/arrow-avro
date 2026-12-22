@@ -3,7 +3,7 @@ require "random/secure"
 require "./codec"
 require "./snappy"
 
-module Querious
+module Arrow
   module Avro
     enum OcfCodec : UInt8
       Null

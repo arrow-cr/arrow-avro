@@ -1,19 +1,19 @@
 require "http/server"
 require "./spec_helper"
 
-alias AV = Querious::Avro
-alias C = Querious::Columnar
+alias AV = Arrow::Avro
+alias C = Arrow
 
-describe Querious::Avro do
+describe Arrow::Avro do
   describe "Schema parsing and serialization" do
     it "parses and round-trips all primitive, complex, named, and logical types" do
       json = <<-JSON
       {
         "type": "record",
         "name": "Event",
-        "namespace": "com.querious.events",
+        "namespace": "com.example.events",
         "doc": "Full-featured event schema",
-        "aliases": ["com.querious.LegacyEvent"],
+        "aliases": ["com.example.LegacyEvent"],
         "fields": [
           {"name": "id", "type": "long"},
           {"name": "active", "type": "boolean", "default": true},
@@ -37,7 +37,7 @@ describe Querious::Avro do
 
       schema = AV::Schema.parse(json)
       schema.kind.should eq(AV::TypeKind::Record)
-      schema.fullname.should eq("com.querious.events.Event")
+      schema.fullname.should eq("com.example.events.Event")
       schema.fields.size.should eq(16)
       schema.field("md5").not_nil!.schema.fixed_size.should eq(16)
       schema.field("level").not_nil!.schema.symbols.should eq(["INFO", "WARN", "ERROR"])
@@ -285,7 +285,7 @@ describe Querious::Avro do
       check_block = AV::SnappyCodec.compress_avro_block("123456789".to_slice)
       IO::ByteFormat::BigEndian.decode(UInt32, check_block[check_block.size - 4, 4]).should eq(0xCBF43926_u32)
 
-      payload = ("querious-avro-snappy-checksum-test-" * 20).to_slice
+      payload = ("arrow-avro-snappy-checksum-test-" * 20).to_slice
       block = AV::SnappyCodec.compress_avro_block(payload)
       expected_crc = Digest::CRC32.checksum(payload)
       actual_crc = IO::ByteFormat::BigEndian.decode(UInt32, block[block.size - 4, 4])
@@ -392,7 +392,7 @@ describe Querious::Avro do
     end
   end
 
-  describe "Arrow RecordBatch conversion and AvroTableProvider" do
+  describe "Arrow RecordBatch conversion and ObjectStore I/O" do
     it "round-trips Arrow RecordBatch with all types, nulls, projection pushdown, and zero MemoryPool leaks" do
       pool = C::MemoryPool.new
       begin
@@ -476,10 +476,9 @@ describe Querious::Avro do
       end
     end
 
-    it "queries single files and directory prefixes via AvroTableProvider and Session#sql" do
+    it "writes and reads Avro OCF files over ObjectStore with zero MemoryPool leaks" do
       pool = C::MemoryPool.new
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
         store = ObjectStore::MemoryObjectStore.new
 
         schema = C::Schema.new([
@@ -500,46 +499,42 @@ describe Querious::Avro do
         ])
 
         begin
-          AV::AvroWriter.write_to_store(store, "sales/part-000.avro", [b1], schema, codec: AV::OcfCodec::Deflate)
-          AV::AvroWriter.write_to_store(store, "sales/part-001.avro", [b2], schema, codec: AV::OcfCodec::Snappy)
+          AV::AvroWriter.write_to_store(store, "sales/part-000.avro", [b1], schema, codec: AV::OcfCodec::Deflate).should eq(3_i64)
+          AV::AvroWriter.write_to_store(store, "sales/part-001.avro", [b2], schema, codec: AV::OcfCodec::Snappy).should eq(2_i64)
         ensure
           b1.release
           b2.release
         end
 
-        # Directory prefix table
-        dir_tbl = AV::AvroTableProvider.new(store, "sales")
-        dir_tbl.files.size.should eq(2)
-        session.register_table("sales", dir_tbl)
+        files = store.list("sales/").sort
+        files.should eq(["sales/part-000.avro", "sales/part-001.avro"])
 
-        res = session.collect(session.sql("SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM sales GROUP BY region ORDER BY region"))
-        begin
-          rows = [] of {String, Float64, Int64}
-          res.each do |rb|
-            rb.row_count.times do |i|
-              rows << {rb[0].as(C::Utf8ViewArray)[i].not_nil!, rb[1].as(C::Float64Array)[i].not_nil!, rb[2].as(C::Int64Array)[i].not_nil!}
+        totals = Hash(String, Float64).new(0.0)
+        counts = Hash(String, Int64).new(0_i64)
+        files.each do |path|
+          io = store.open_read_io(path)
+          begin
+            reader = AV::AvroBatchReader.new(io, pool: pool)
+            batches = reader.read_all
+            begin
+              batches.each do |rb|
+                rb.row_count.times do |i|
+                  reg = rb[1].as(C::Utf8ViewArray)[i].not_nil!
+                  amt = rb[2].as(C::Float64Array)[i].not_nil!
+                  totals[reg] += amt
+                  counts[reg] += 1_i64
+                end
+              end
+            ensure
+              batches.each(&.release)
             end
+          ensure
+            io.close
           end
-          rows.should eq([{"eu", 60.0, 2_i64}, {"us", 90.0, 3_i64}])
-        ensure
-          res.each(&.release)
         end
 
-        # Single file + Session#write_avro / register_avro round-trip
-        written = session.write_avro(session.sql("SELECT id, amount FROM sales WHERE region = 'us' ORDER BY id"), "mem://us_sales.avro", codec: AV::OcfCodec::Snappy)
-        written.should eq(3_i64)
-        session.register_avro("us_sales", "mem://us_sales.avro")
-
-        res2 = session.collect(session.sql("SELECT id, amount FROM us_sales WHERE amount >= 30.0 ORDER BY id LIMIT 2"))
-        begin
-          ids = [] of Int64
-          res2.each do |rb|
-            rb.row_count.times { |i| ids << rb[0].as(C::Int64Array)[i].not_nil! }
-          end
-          ids.should eq([3_i64, 5_i64])
-        ensure
-          res2.each(&.release)
-        end
+        totals.should eq({"eu" => 60.0, "us" => 90.0})
+        counts.should eq({"eu" => 2_i64, "us" => 3_i64})
 
         pool.used_bytes.should eq(0_i64)
         pool.live_allocations.should eq(0_i64)

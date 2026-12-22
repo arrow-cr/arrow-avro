@@ -1,2 +1,2 @@
 require "spec"
-require "../src/querious-avro"
+require "../src/arrow-avro"

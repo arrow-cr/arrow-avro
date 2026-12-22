@@ -1,6 +1,6 @@
 require "./ocf"
 
-module Querious
+module Arrow
   module Avro
     # Apache Iceberg v2 `manifest_file` record (entry inside a `manifest_list` Avro OCF file).
     struct IcebergManifestListEntry

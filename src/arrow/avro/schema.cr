@@ -1,8 +1,8 @@
 require "json"
 
-module Querious
+module Arrow
   module Avro
-    class Error < Exception
+    class Error < Arrow::Error
     end
 
     class SchemaError < Error

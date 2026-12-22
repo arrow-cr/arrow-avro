@@ -1,6 +1,6 @@
 require "./schema"
 
-module Querious
+module Arrow
   module Avro
     # Explicit branch wrapper for ambiguous multi-branch Avro unions.
     class UnionValue
