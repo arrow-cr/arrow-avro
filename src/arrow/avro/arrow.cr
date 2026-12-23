@@ -801,6 +801,9 @@ module Arrow
       getter full_schema : Arrow::Schema
       getter output_schema : Arrow::Schema
       getter projection : ::Array(Int32)?
+      getter batch_size : Int32
+
+      protected getter ocf : OcfReader
 
       @ocf : OcfReader
       @pool : Arrow::MemoryPool
@@ -886,41 +889,15 @@ module Arrow
 
               if builders.nil?
                 init_cap = Math.min(@batch_size, Math.max(take, 1))
-                b_arr = ::Array(DirectColumnBuilder).new(n_out)
-                begin
-                  @proj_indices.each do |fi|
-                    b_arr << DirectColumnBuilder.new(@full_schema[fi].data_type, @full_schema[fi].nullable?, init_cap, @pool)
-                  end
-                rescue ex
-                  b_arr.each(&.release)
-                  raise ex
-                end
-                builders = b_arr
+                builders = create_builders(init_cap)
               else
                 needed = cur_rows + take
                 builders.not_nil!.each(&.ensure_capacity(needed, cur_rows))
               end
 
               b_ref = builders.not_nil!
-              end_row = cur_rows + take
-              row = cur_rows
-
-              while row < end_row
-                fi = 0
-                while fi < n_fields
-                  plan = plans[fi]
-                  out_i = plan.out_col
-                  if out_i >= 0
-                    p = decode_field_ptr(p, p_end, plan, b_ref[out_i], row)
-                  else
-                    p = skip_field_ptr(p, p_end, plan)
-                  end
-                  fi += 1
-                end
-                row += 1
-              end
-
-              cur_rows = end_row
+              p = decode_rows_into(p, p_end, b_ref, cur_rows, cur_rows + take)
+              cur_rows += take
               remaining_in_block -= take.to_i64
 
               if cur_rows >= @batch_size
@@ -1155,6 +1132,50 @@ module Arrow
         end
       end
 
+      protected def create_builders(capacity : Int32) : ::Array(DirectColumnBuilder)
+        b_arr = ::Array(DirectColumnBuilder).new(@proj_indices.size)
+        begin
+          @proj_indices.each do |fi|
+            b_arr << DirectColumnBuilder.new(@full_schema[fi].data_type, @full_schema[fi].nullable?, capacity, @pool)
+          end
+          b_arr
+        rescue ex
+          b_arr.each(&.release)
+          raise ex
+        end
+      end
+
+      protected def decode_rows_into(
+        p : Pointer(UInt8),
+        p_end : Pointer(UInt8),
+        builders : ::Array(DirectColumnBuilder),
+        start_row : Int32,
+        end_row : Int32,
+      ) : Pointer(UInt8)
+        plans = @field_plans
+        n_fields = plans.size
+        row = start_row
+        while row < end_row
+          fi = 0
+          while fi < n_fields
+            plan = plans[fi]
+            out_i = plan.out_col
+            if out_i >= 0
+              p = decode_field_ptr(p, p_end, plan, builders[out_i], row)
+            else
+              p = skip_field_ptr(p, p_end, plan)
+            end
+            fi += 1
+          end
+          row += 1
+        end
+        p
+      end
+
+      protected def finish_builders(builders : ::Array(DirectColumnBuilder), row_count : Int32) : Arrow::RecordBatch
+        build_batch(builders, row_count)
+      end
+
       private def build_batch(builders : ::Array(DirectColumnBuilder), row_count : Int32) : Arrow::RecordBatch
         cols = ::Array(Arrow::ColumnArray).new(builders.size)
         begin
@@ -1164,6 +1185,114 @@ module Arrow
           cols.each(&.release)
           builders.each(&.release)
           raise ex
+        end
+      end
+    end
+
+    # Pull-based `Arrow::BatchStream` over an Avro OCF stream, decoding one
+    # batch at a time with bounded memory, projection pushdown, limit,
+    # cancellation, and `Arrow::Stats::ReadMetrics` accounting.
+    class AvroBatchStream
+      include Arrow::BatchStream
+
+      getter schema : Arrow::Schema
+
+      @reader : AvroBatchReader
+      @limit : Int64?
+      @cancellation : Arrow::CancellationToken?
+      @metrics : Arrow::Stats::ReadMetrics?
+      @def_sc : ::Deflate::Scratch?
+      @cur_payload : Bytes = Bytes.empty
+      @cur_ptr : Pointer(UInt8) = Pointer(UInt8).null
+      @cur_end : Pointer(UInt8) = Pointer(UInt8).null
+      @remaining_in_block : Int64 = 0_i64
+      @emitted : Int64 = 0_i64
+      @closed : Bool = false
+
+      def initialize(
+        @reader : AvroBatchReader,
+        @limit : Int64? = nil,
+        @cancellation : Arrow::CancellationToken? = nil,
+        @metrics : Arrow::Stats::ReadMetrics? = nil,
+      )
+        @schema = @reader.output_schema
+        @def_sc = @reader.ocf.codec.deflate? ? ::Deflate::ScratchPool.acquire : nil
+      end
+
+      def next_batch : Arrow::RecordBatch?
+        return nil if @closed
+        if (lim = @limit) && @emitted >= lim
+          close
+          return nil
+        end
+
+        @cancellation.try(&.check!)
+        batch_size = @reader.batch_size
+        builders : ::Array(DirectColumnBuilder)? = nil
+        cur_rows = 0
+
+        begin
+          while cur_rows < batch_size
+            if (lim = @limit) && (@emitted + cur_rows) >= lim
+              break
+            end
+
+            if @remaining_in_block == 0_i64
+              @cancellation.try(&.check!)
+              res = @reader.ocf.next_block_scratch(@def_sc)
+              break unless res
+              @metrics.try(&.record_row_group_read)
+              @remaining_in_block = res[0]
+              @cur_payload = res[1]
+              @cur_ptr = @cur_payload.to_unsafe
+              @cur_end = @cur_ptr + @cur_payload.size
+              next if @remaining_in_block == 0_i64
+            end
+
+            take64 = Math.min(@remaining_in_block, (batch_size - cur_rows).to_i64)
+            if lim = @limit
+              left = lim - (@emitted + cur_rows)
+              break if left <= 0_i64
+              take64 = Math.min(take64, left)
+            end
+            take = take64.to_i32
+
+            if builders.nil?
+              init_cap = Math.min(batch_size, Math.max(take, 1))
+              builders = @reader.create_builders(init_cap)
+            else
+              builders.not_nil!.each(&.ensure_capacity(cur_rows + take, cur_rows))
+            end
+
+            b_ref = builders.not_nil!
+            @cur_ptr = @reader.decode_rows_into(@cur_ptr, @cur_end, b_ref, cur_rows, cur_rows + take)
+            cur_rows += take
+            @remaining_in_block -= take.to_i64
+          end
+
+          if cur_rows > 0 && (b_ref = builders)
+            batch = @reader.finish_builders(b_ref, cur_rows)
+            builders = nil
+            @emitted += cur_rows.to_i64
+            @metrics.try(&.record_rows_read(cur_rows))
+            return batch
+          end
+
+          close
+          nil
+        rescue ex
+          builders.try(&.each(&.release))
+          close
+          raise ex
+        end
+      end
+
+      def close : Nil
+        return if @closed
+        @closed = true
+        if sc = @def_sc
+          @def_sc = nil
+          ::Deflate::ScratchPool.release(sc)
         end
       end
     end

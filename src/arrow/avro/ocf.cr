@@ -1,149 +1,10 @@
-require "compress/deflate"
+require "deflate"
 require "random/secure"
-require "sync"
 require "./codec"
 require "./snappy"
 
 module Arrow
   module Avro
-    @[Link("z")]
-    private lib LibAvroZ
-      fun inflateReset(stream : LibZ::ZStream*) : LibZ::Error
-    end
-
-    # Thread-safe pooled LibZ deflate/inflate scratch eliminating per-block
-    # `deflateInit2`/`deflateEnd` and `IO::Memory` allocations for Avro OCF Deflate blocks.
-    class DeflateScratch
-      MAX_POOLED = 16
-      @@mutex = Sync::Mutex.new
-      @@pool = [] of DeflateScratch
-
-      property buf : Bytes = Bytes.empty
-      @def_init : Bool = false
-      @z_def : LibZ::ZStream = LibZ::ZStream.new
-      @inf_init : Bool = false
-      @z_inf : LibZ::ZStream = LibZ::ZStream.new
-
-      def self.acquire : DeflateScratch
-        @@mutex.synchronize { @@pool.pop? } || new
-      end
-
-      def release : Nil
-        @buf = Bytes.empty if @buf.size > 4 * 1024 * 1024
-        kept = @@mutex.synchronize do
-          if @@pool.size < MAX_POOLED
-            @@pool << self
-            true
-          else
-            false
-          end
-        end
-        finalize_streams unless kept
-      end
-
-      def finalize
-        finalize_streams
-      end
-
-      private def finalize_streams : Nil
-        if @def_init
-          LibZ.deflateEnd(pointerof(@z_def))
-          @def_init = false
-        end
-        if @inf_init
-          LibZ.inflateEnd(pointerof(@z_inf))
-          @inf_init = false
-        end
-      end
-
-      def compress(uncompressed : Bytes) : Bytes
-        unless @def_init
-          @z_def = LibZ::ZStream.new
-          err = LibZ.deflateInit2(
-            pointerof(@z_def),
-            1, # Z_BEST_SPEED: RFC-1951 compliant, avoids zlib lvl-6 pathological float64 hash chains
-            LibZ::Z_DEFLATED,
-            -LibZ::MAX_BITS,
-            LibZ::DEF_MEM_LEVEL,
-            0,
-            LibZ.zlibVersion,
-            sizeof(LibZ::ZStream),
-          )
-          raise CodecError.new("Avro deflateInit2 failed: #{err}") unless err.ok?
-          @def_init = true
-        else
-          err = LibZ.deflateReset(pointerof(@z_def))
-          raise CodecError.new("Avro deflateReset failed: #{err}") unless err.ok?
-        end
-
-        bound = uncompressed.size + (uncompressed.size >> 8) + 64
-        if @buf.size < bound
-          @buf = Bytes.new(Math.max(bound, @buf.size * 2))
-        end
-
-        @z_def.next_in = uncompressed.to_unsafe
-        @z_def.avail_in = uncompressed.size.to_u32
-        @z_def.next_out = @buf.to_unsafe
-        @z_def.avail_out = @buf.size.to_u32
-
-        res = LibZ.deflate(pointerof(@z_def), LibZ::Flush::FINISH)
-        unless res.stream_end?
-          raise CodecError.new("Avro deflate failed: #{res}")
-        end
-        @buf[0, @z_def.total_out.to_i32]
-      end
-
-      def decompress(compressed : Bytes) : Bytes
-        return Bytes.empty if compressed.empty?
-        unless @inf_init
-          @z_inf = LibZ::ZStream.new
-          err = LibZ.inflateInit2(
-            pointerof(@z_inf),
-            -LibZ::MAX_BITS,
-            LibZ.zlibVersion,
-            sizeof(LibZ::ZStream),
-          )
-          raise CodecError.new("Avro inflateInit2 failed: #{err}") unless err.ok?
-          @inf_init = true
-        else
-          err = LibAvroZ.inflateReset(pointerof(@z_inf))
-          raise CodecError.new("Avro inflateReset failed: #{err}") unless err.ok?
-        end
-
-        est = Math.max(65_536, compressed.size * 4)
-        if @buf.size < est
-          @buf = Bytes.new(est)
-        end
-
-        @z_inf.next_in = compressed.to_unsafe
-        @z_inf.avail_in = compressed.size.to_u32
-        out_pos = 0
-
-        loop do
-          if out_pos >= @buf.size
-            nb = Bytes.new(@buf.size * 2)
-            Intrinsics.memcpy(nb.to_unsafe.as(Void*), @buf.to_unsafe.as(Void*), out_pos.to_u64, false)
-            @buf = nb
-          end
-          @z_inf.next_out = @buf.to_unsafe + out_pos
-          @z_inf.avail_out = (@buf.size - out_pos).to_u32
-          res = LibZ.inflate(pointerof(@z_inf), LibZ::Flush::NO_FLUSH)
-          out_pos = @z_inf.total_out.to_i32
-          break if res.stream_end?
-          if res.ok? || res.buf_error?
-            if @z_inf.avail_out == 0
-              next
-            end
-            break if @z_inf.avail_in == 0
-          else
-            raise CodecError.new("Avro inflate failed: #{res}")
-          end
-        end
-
-        @buf[0, out_pos]
-      end
-    end
-
     enum OcfCodec : UInt8
       Null
       Deflate
@@ -172,11 +33,10 @@ module Arrow
         when .null?
           uncompressed
         when .deflate?
-          sc = DeflateScratch.acquire
           begin
-            sc.compress(uncompressed).dup
-          ensure
-            sc.release
+            ::Deflate.compress_raw(uncompressed)
+          rescue ex : ::Deflate::Error
+            raise CodecError.new(ex.message)
           end
         when .snappy?
           SnappyCodec.compress_avro_block(uncompressed)
@@ -190,11 +50,10 @@ module Arrow
         when .null?
           compressed
         when .deflate?
-          sc = DeflateScratch.acquire
           begin
-            sc.decompress(compressed).dup
-          ensure
-            sc.release
+            ::Deflate.decompress_raw(compressed)
+          rescue ex : ::Deflate::Error
+            raise CodecError.new(ex.message)
           end
         when .snappy?
           SnappyCodec.decompress_avro_block(compressed)
@@ -234,7 +93,7 @@ module Arrow
       @block_count : Int64 = 0_i64
       @snappy_ht : Slice(UInt16)? = nil
       @snappy_buf : Bytes = Bytes.empty
-      @deflate_scratch : DeflateScratch? = nil
+      @deflate_scratch : ::Deflate::Scratch? = nil
 
       def initialize(
         @io : IO,
@@ -326,8 +185,12 @@ module Arrow
           IO::ByteFormat::BigEndian.encode(crc, @snappy_buf[written, 4])
           @snappy_buf[0, written + 4]
         elsif @codec.deflate?
-          sc = @deflate_scratch ||= DeflateScratch.acquire
-          sc.compress(uncompressed)
+          sc = @deflate_scratch ||= ::Deflate::ScratchPool.acquire
+          begin
+            sc.compress_raw(uncompressed)
+          rescue ex : ::Deflate::Error
+            raise CodecError.new(ex.message)
+          end
         else
           @codec.compress(uncompressed)
         end
@@ -341,7 +204,7 @@ module Arrow
         ensure
           if sc = @deflate_scratch
             @deflate_scratch = nil
-            sc.release
+            ::Deflate::ScratchPool.release(sc)
           end
         end
       end
@@ -430,22 +293,107 @@ module Arrow
       # Streams blocks yielding `{object_count, decompressed_payload}` where `payload`
       # may reference an internal reusable scratch buffer (valid only during the block yield).
       def each_block_scratch(& : Int64, Bytes ->) : Nil
-        def_sc : DeflateScratch? = @codec.deflate? ? DeflateScratch.acquire : nil
+        def_sc : ::Deflate::Scratch? = @codec.deflate? ? ::Deflate::ScratchPool.acquire : nil
         begin
-          while res = read_raw_block_header_and_compressed(reuse_comp_buf: true)
-            object_count, compressed = res
-            payload = if @codec.snappy?
-                        decompress_snappy_scratch(compressed)
-                      elsif sc = def_sc
-                        sc.decompress(compressed)
-                      else
-                        @codec.decompress(compressed)
-                      end
-            yield object_count, payload
+          while res = next_block_scratch(def_sc)
+            yield res[0], res[1]
           end
         ensure
-          def_sc.try(&.release)
+          if sc = def_sc
+            ::Deflate::ScratchPool.release(sc)
+          end
         end
+      end
+
+      # Reads and decompresses the next OCF block using reusable internal scratch
+      # buffers (valid until the next call). Returns `nil` at EOF.
+      protected def next_block_scratch(def_sc : ::Deflate::Scratch? = nil) : {Int64, Bytes}?
+        res = read_raw_block_header_and_compressed(reuse_comp_buf: true)
+        return nil unless res
+        object_count, compressed = res
+        payload = if @codec.snappy?
+                    decompress_snappy_scratch(compressed)
+                  elsif sc = def_sc
+                    begin
+                      sc.decompress_raw(compressed)
+                    rescue ex : ::Deflate::Error
+                      raise CodecError.new(ex.message)
+                    end
+                  else
+                    @codec.decompress(compressed)
+                  end
+        {object_count, payload}
+      end
+
+      # Scans all remaining OCF block headers without decompressing payloads,
+      # verifying sync markers and returning `{block_count, total_row_count}`.
+      def count_blocks_and_rows : {Int32, Int64}
+        blocks = 0
+        rows = 0_i64
+        while object_count = skip_raw_block
+          blocks += 1
+          rows += object_count
+        end
+        {blocks, rows}
+      end
+
+      private def skip_raw_block : Int64?
+        first_byte = @io.read_byte
+        return nil unless first_byte
+
+        u = (first_byte & 0x7F_u8).to_u64
+        if (first_byte & 0x80_u8) != 0_u8
+          shift = 7
+          loop do
+            b = @io.read_byte || raise CodecError.new("Unexpected EOF reading OCF block count")
+            u |= ((b & 0x7F_u8).to_u64 << shift)
+            break if (b & 0x80_u8) == 0_u8
+            shift += 7
+            raise CodecError.new("OCF block count varint overflow") if shift >= 64
+          end
+        end
+        object_count = ((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!)
+        raise CodecError.new("Invalid negative OCF block object_count: #{object_count}") if object_count < 0
+
+        byte_count = BinaryDecoder.read_zigzag_long(@io)
+        raise CodecError.new("Invalid negative OCF block byte_count: #{byte_count}") if byte_count < 0
+
+        if (mem = @io).is_a?(IO::Memory)
+          bc = byte_count.to_i32
+          pos = mem.pos
+          if pos + bc > mem.bytesize
+            raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
+          end
+          pos += bc
+          if pos + SYNC_SIZE > mem.bytesize
+            raise CodecError.new("Unexpected EOF reading OCF block sync marker")
+          end
+          if LibC.memcmp((mem.buffer + pos).as(Void*), @sync_marker.to_unsafe.as(Void*), SYNC_SIZE.to_u64) != 0
+            raise CodecError.new("Avro OCF sync marker mismatch")
+          end
+          mem.pos = pos + SYNC_SIZE
+          return object_count
+        end
+
+        if byte_count > 0_i64
+          begin
+            @io.skip(byte_count)
+          rescue IO::EOFError
+            raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
+          end
+        end
+
+        sync = uninitialized StaticArray(UInt8, 16)
+        begin
+          @io.read_fully(sync.to_slice)
+        rescue IO::EOFError
+          raise CodecError.new("Unexpected EOF reading OCF block sync marker")
+        end
+        if LibC.memcmp(sync.to_unsafe.as(Void*), @sync_marker.to_unsafe.as(Void*), SYNC_SIZE.to_u64) != 0
+          raise CodecError.new("Avro OCF sync marker mismatch")
+        end
+
+        object_count
       end
 
       private def decompress_snappy_scratch(block : Bytes) : Bytes
