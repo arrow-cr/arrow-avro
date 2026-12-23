@@ -8,9 +8,11 @@ module Arrow
     module SnappyCodec
       extend self
 
-      HASH_BITS       = 14
-      HASH_SIZE       = 1 << HASH_BITS
-      MAX_COPY_OFFSET = 65_535
+      HASH_BITS          = 14
+      HASH_SIZE          = 1 << HASH_BITS
+      MAX_BLOCK_SIZE     = 65_536
+      INPUT_MARGIN_BYTES =     15
+      MAX_COPY_OFFSET    = 65_535
 
       @[AlwaysInline]
       def max_compressed_length(src_size : Int32) : Int32
@@ -24,7 +26,7 @@ module Arrow
         len.to_i32
       end
 
-      def compress_avro_block(uncompressed : Bytes, hash_table : Slice(Int32)? = nil) : Bytes
+      def compress_avro_block(uncompressed : Bytes, hash_table : Slice(UInt16) | Slice(Int32) | Nil = nil) : Bytes
         result = Bytes.new(max_compressed_length(uncompressed.size) + 4)
         written = compress_into(uncompressed, result.to_unsafe, hash_table)
         crc = Digest::CRC32.checksum(uncompressed)
@@ -80,21 +82,58 @@ module Arrow
       end
 
       # Compresses `src` directly into `dst_ptr` (capacity >= `max_compressed_length(src.size)`).
-      # Optional `hash_table` (size >= `HASH_SIZE`) avoids per-block hash table allocations.
+      # Optional `hash_table` (`Slice(UInt16)` of size >= `HASH_SIZE`) avoids per-block allocations.
       def compress_into(
         src : Bytes,
         dst_ptr : Pointer(UInt8),
-        hash_table : Slice(Int32)? = nil,
+        hash_table : Slice(UInt16) | Slice(Int32) | Nil = nil,
       ) : Int32
         n = src.size
         d = write_uvarint_ptr(dst_ptr, n.to_u64)
         return (d - dst_ptr).to_i32 if n == 0
 
         s = src.to_unsafe
-        if n < 8
+        if n < 16
           d = emit_literal_ptr(d, s, n)
           return (d - dst_ptr).to_i32
         end
+
+        table_ptr = if hash_table.is_a?(Slice(UInt16))
+                      hash_table.to_unsafe
+                    elsif hash_table.is_a?(Slice(Int32))
+                      hash_table.to_unsafe.as(Pointer(UInt16))
+                    else
+                      first_block = n < MAX_BLOCK_SIZE ? n : MAX_BLOCK_SIZE
+                      ht_bits = 8
+                      while ht_bits < HASH_BITS && (1 << ht_bits) < first_block
+                        ht_bits += 1
+                      end
+                      Slice(UInt16).new(1 << ht_bits, 0_u16).to_unsafe
+                    end
+
+        offset = 0
+        while offset < n
+          rem = n - offset
+          block_len = rem > MAX_BLOCK_SIZE ? MAX_BLOCK_SIZE : rem
+          d = compress_fragment(s + offset, block_len, d, table_ptr)
+          offset += block_len
+        end
+
+        (d - dst_ptr).to_i32
+      end
+
+      @[AlwaysInline]
+      private def hash_u32(v : UInt32, shift : Int32) : Int32
+        ((v &* 0x1e35a7bd_u32) >> shift).to_i32
+      end
+
+      private def compress_fragment(
+        s : Pointer(UInt8),
+        n : Int32,
+        d : Pointer(UInt8),
+        table_ptr : Pointer(UInt16),
+      ) : Pointer(UInt8)
+        return emit_literal_ptr(d, s, n) if n < 16
 
         ht_bits = 8
         while ht_bits < HASH_BITS && (1 << ht_bits) < n
@@ -102,47 +141,95 @@ module Arrow
         end
         ht_size = 1 << ht_bits
         shift = 32 - ht_bits
+        Intrinsics.memset(table_ptr.as(Void*), 0_u8, (ht_size << 1).to_u64, false)
 
-        table_ptr = if ht = hash_table
-                      Intrinsics.memset(ht.to_unsafe.as(Void*), 0xFF_u8, (ht_size * 4).to_u64, false)
-                      ht.to_unsafe
-                    else
-                      Slice(Int32).new(ht_size, -1).to_unsafe
-                    end
-
-        ip = 0
+        ip_limit = n - INPUT_MARGIN_BYTES
+        ip = 1
         next_emit = 0
-        ip_limit = n - 4
+        cur_u32 = load_u32_le(s + 1)
+        next_hash = hash_u32(cur_u32, shift)
 
-        while ip <= ip_limit
-          v = load_u32_le(s + ip)
-          h = ((v &* 0x1e35a7bd_u32) >> shift).to_i32
-          candidate = table_ptr[h]
-          table_ptr[h] = ip
+        loop do
+          skip = 32
+          candidate = 0
+          found = false
 
-          if candidate >= 0 && (ip - candidate) <= MAX_COPY_OFFSET && load_u32_le(s + candidate) == v
-            if ip > next_emit
-              d = emit_literal_ptr(d, s + next_emit, ip - next_emit)
+          loop do
+            ip_next = ip &+ (skip >> 5)
+            skip &+= 1
+            break if ip_next > ip_limit
+
+            next_u32 = load_u32_le(s + ip_next)
+            h = next_hash
+            next_hash = hash_u32(next_u32, shift)
+            candidate = table_ptr[h].to_i32
+            table_ptr[h] = ip.to_u16!
+            if load_u32_le(s + candidate) == cur_u32
+              found = true
+              break
             end
-
-            match_len = extend_match(s, candidate, ip, n)
-            d = emit_copy_ptr(d, ip - candidate, match_len)
-            ip += match_len
-            next_emit = ip
-            if ip <= ip_limit
-              v_prev = load_u32_le(s + ip - 1)
-              table_ptr[((v_prev &* 0x1e35a7bd_u32) >> shift).to_i32] = ip - 1
-            end
-          else
-            ip += 1 + ((ip - next_emit) >> 5)
+            ip = ip_next
+            cur_u32 = next_u32
           end
+
+          break unless found
+
+          if ip > next_emit
+            d = emit_literal_fast(d, s + next_emit, ip &- next_emit)
+          end
+
+          done_block = false
+          loop do
+            base_ip = ip
+            match_len = extend_match(s, candidate, ip, n)
+            ip &+= match_len
+            next_emit = ip
+            d = emit_copy_ptr(d, base_ip &- candidate, match_len)
+            if ip >= ip_limit
+              done_block = true
+              break
+            end
+
+            x = load_u64_le(s + (ip &- 1))
+            prev_u32 = x.to_u32!
+            curr_u32 = (x >> 8).to_u32!
+            table_ptr[hash_u32(prev_u32, shift)] = (ip &- 1).to_u16!
+            h = hash_u32(curr_u32, shift)
+            candidate = table_ptr[h].to_i32
+            table_ptr[h] = ip.to_u16!
+            if load_u32_le(s + candidate) != curr_u32
+              ip &+= 1
+              cur_u32 = (x >> 16).to_u32!
+              next_hash = hash_u32(cur_u32, shift)
+              break
+            end
+          end
+
+          break if done_block
         end
 
         if next_emit < n
           d = emit_literal_ptr(d, s + next_emit, n - next_emit)
         end
+        d
+      end
 
-        (d - dst_ptr).to_i32
+      @[AlwaysInline]
+      private def emit_literal_fast(d : Pointer(UInt8), lit : Pointer(UInt8), len : Int32) : Pointer(UInt8)
+        n = len &- 1
+        if n < 60
+          d.value = (n << 2).to_u8!
+          d += 1
+          if len <= 16
+            Intrinsics.memcpy(d.as(Void*), lit.as(Void*), 8_u64, false)
+            Intrinsics.memcpy((d + 8).as(Void*), (lit + 8).as(Void*), 8_u64, false) if len > 8
+            return d + len
+          end
+        else
+          return emit_literal_ptr(d, lit, len)
+        end
+        Intrinsics.memcpy(d.as(Void*), lit.as(Void*), len.to_u64, false)
+        d + len
       end
 
       private def decompress_body(
