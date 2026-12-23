@@ -6,9 +6,9 @@ authors:
 
 description: |
   Pure-Crystal Apache Avro 1.11 codec (schema parser, binary encoder/decoder,
-  schema resolution, OCF container with Null/Deflate/Snappy, Confluent Schema
-  Registry wire codec, Apache Iceberg v2 manifests, and Arrow RecordBatch
-  streaming conversion) under `Arrow::Avro`.
+  schema resolution, OCF container with Null/Deflate/Snappy, opt-in Confluent
+  Schema Registry wire codec, and Arrow RecordBatch streaming conversion) under
+  `Arrow::Avro`.
 
 dependencies:
   arrow-array:
@@ -22,9 +22,6 @@ dependencies:
     branch: main
   snappy:
     github: compress-cr/snappy
-    branch: main
-  deflate:
-    github: compress-cr/deflate
     branch: main
 
 crystal: '>= 1.22.0'

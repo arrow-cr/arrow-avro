@@ -1,5 +1,7 @@
-require "deflate"
+require "compress/deflate"
+require "digest/crc32"
 require "random/secure"
+require "snappy"
 require "./codec"
 require "./snappy"
 
@@ -34,8 +36,10 @@ module Arrow
           uncompressed
         when .deflate?
           begin
-            ::Deflate.compress_raw(uncompressed)
-          rescue ex : ::Deflate::Error
+            io = IO::Memory.new
+            Compress::Deflate::Writer.open(io, level: 1) { |w| w.write(uncompressed) }
+            io.to_slice
+          rescue ex : Compress::Deflate::Error
             raise CodecError.new(ex.message)
           end
         when .snappy?
@@ -51,8 +55,8 @@ module Arrow
           compressed
         when .deflate?
           begin
-            ::Deflate.decompress_raw(compressed)
-          rescue ex : ::Deflate::Error
+            Compress::Deflate::Reader.open(IO::Memory.new(compressed, writable: false), &.getb_to_end)
+          rescue ex : Compress::Deflate::Error
             raise CodecError.new(ex.message)
           end
         when .snappy?
@@ -93,7 +97,7 @@ module Arrow
       @block_count : Int64 = 0_i64
       @snappy_ht : Slice(UInt16)? = nil
       @snappy_buf : Bytes = Bytes.empty
-      @deflate_scratch : ::Deflate::Scratch? = nil
+      @deflate_io : IO::Memory? = nil
 
       def initialize(
         @io : IO,
@@ -175,22 +179,28 @@ module Arrow
 
       private def compress_block(uncompressed : Bytes) : Bytes
         if @codec.snappy?
-          needed = SnappyCodec.max_compressed_length(uncompressed.size) + 4
+          needed = ::Snappy.max_compressed_length(uncompressed.size) + 4
           if @snappy_buf.size < needed
             @snappy_buf = Bytes.new(Math.max(needed, @snappy_buf.size * 2))
           end
-          ht = @snappy_ht ||= Slice(UInt16).new(SnappyCodec::HASH_SIZE, 0_u16)
-          written = SnappyCodec.compress_into(uncompressed, @snappy_buf.to_unsafe, ht)
+          ht = @snappy_ht ||= Slice(UInt16).new(::Snappy::HASH_SIZE, 0_u16)
+          written = begin
+            ::Snappy.compress_into(uncompressed, @snappy_buf.to_unsafe, ht)
+          rescue ex : ::Snappy::Error
+            raise CodecError.new(ex.message)
+          end
           crc = Digest::CRC32.checksum(uncompressed)
           IO::ByteFormat::BigEndian.encode(crc, @snappy_buf[written, 4])
           @snappy_buf[0, written + 4]
         elsif @codec.deflate?
-          sc = @deflate_scratch ||= ::Deflate::ScratchPool.acquire
+          io = @deflate_io ||= IO::Memory.new
+          io.clear
           begin
-            sc.compress_raw(uncompressed)
-          rescue ex : ::Deflate::Error
+            Compress::Deflate::Writer.open(io, level: 1) { |w| w.write(uncompressed) }
+          rescue ex : Compress::Deflate::Error
             raise CodecError.new(ex.message)
           end
+          io.to_slice
         else
           @codec.compress(uncompressed)
         end
@@ -198,15 +208,8 @@ module Arrow
 
       def close : Nil
         return if @closed
-        begin
-          flush_block
-          @closed = true
-        ensure
-          if sc = @deflate_scratch
-            @deflate_scratch = nil
-            ::Deflate::ScratchPool.release(sc)
-          end
-        end
+        flush_block
+        @closed = true
       end
 
       private def write_header : Nil
@@ -235,6 +238,7 @@ module Arrow
       @io : IO
       @comp_scratch : Bytes = Bytes.empty
       @decomp_scratch : Bytes = Bytes.empty
+      @deflate_io : IO::Memory? = nil
 
       def initialize(@io : IO, @reader_schema : Schema? = nil)
         magic = Bytes.new(4)
@@ -293,32 +297,21 @@ module Arrow
       # Streams blocks yielding `{object_count, decompressed_payload}` where `payload`
       # may reference an internal reusable scratch buffer (valid only during the block yield).
       def each_block_scratch(& : Int64, Bytes ->) : Nil
-        def_sc : ::Deflate::Scratch? = @codec.deflate? ? ::Deflate::ScratchPool.acquire : nil
-        begin
-          while res = next_block_scratch(def_sc)
-            yield res[0], res[1]
-          end
-        ensure
-          if sc = def_sc
-            ::Deflate::ScratchPool.release(sc)
-          end
+        while res = next_block_scratch
+          yield res[0], res[1]
         end
       end
 
       # Reads and decompresses the next OCF block using reusable internal scratch
       # buffers (valid until the next call). Returns `nil` at EOF.
-      protected def next_block_scratch(def_sc : ::Deflate::Scratch? = nil) : {Int64, Bytes}?
+      protected def next_block_scratch : {Int64, Bytes}?
         res = read_raw_block_header_and_compressed(reuse_comp_buf: true)
         return nil unless res
         object_count, compressed = res
         payload = if @codec.snappy?
                     decompress_snappy_scratch(compressed)
-                  elsif sc = def_sc
-                    begin
-                      sc.decompress_raw(compressed)
-                    rescue ex : ::Deflate::Error
-                      raise CodecError.new(ex.message)
-                    end
+                  elsif @codec.deflate?
+                    decompress_deflate_scratch(compressed)
                   else
                     @codec.decompress(compressed)
                   end
@@ -337,7 +330,7 @@ module Arrow
         {blocks, rows}
       end
 
-      private def skip_raw_block : Int64?
+      private def read_block_object_count : Int64?
         first_byte = @io.read_byte
         return nil unless first_byte
 
@@ -354,6 +347,12 @@ module Arrow
         end
         object_count = ((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!)
         raise CodecError.new("Invalid negative OCF block object_count: #{object_count}") if object_count < 0
+        object_count
+      end
+
+      private def skip_raw_block : Int64?
+        object_count = read_block_object_count
+        return nil unless object_count
 
         byte_count = BinaryDecoder.read_zigzag_long(@io)
         raise CodecError.new("Invalid negative OCF block byte_count: #{byte_count}") if byte_count < 0
@@ -396,18 +395,37 @@ module Arrow
         object_count
       end
 
+      private def decompress_deflate_scratch(compressed : Bytes) : Bytes
+        io = @deflate_io ||= IO::Memory.new
+        io.clear
+        begin
+          Compress::Deflate::Reader.open(IO::Memory.new(compressed, writable: false)) { |r| IO.copy(r, io) }
+        rescue ex : Compress::Deflate::Error
+          raise CodecError.new(ex.message)
+        end
+        io.to_slice
+      end
+
       private def decompress_snappy_scratch(block : Bytes) : Bytes
         raise CodecError.new("Truncated Avro Snappy block (missing 4-byte CRC32)") if block.size < 4
         payload = block[0, block.size - 4]
         expected_crc = IO::ByteFormat::BigEndian.decode(UInt32, block[block.size - 4, 4])
-        ulen = SnappyCodec.uncompressed_length(payload)
+        ulen = begin
+          ::Snappy.uncompressed_length(payload)
+        rescue ex : ::Snappy::Error
+          raise CodecError.new(ex.message)
+        end
         uncompressed = if ulen == 0
                          Bytes.empty
                        else
                          if @decomp_scratch.size < ulen
                            @decomp_scratch = Bytes.new(Math.max(ulen, @decomp_scratch.size * 2))
                          end
-                         written = SnappyCodec.decompress_into(payload, @decomp_scratch.to_unsafe, ulen)
+                         written = begin
+                           ::Snappy.decompress_into(payload, @decomp_scratch.to_unsafe, ulen)
+                         rescue ex : ::Snappy::Error
+                           raise CodecError.new(ex.message)
+                         end
                          @decomp_scratch[0, written]
                        end
         actual_crc = Digest::CRC32.checksum(uncompressed)
@@ -420,23 +438,8 @@ module Arrow
       end
 
       private def read_raw_block_header_and_compressed(reuse_comp_buf : Bool) : {Int64, Bytes}?
-        first_byte = @io.read_byte
-        return nil unless first_byte
-
-        # Decode zigzag long starting from first_byte
-        u = (first_byte & 0x7F_u8).to_u64
-        if (first_byte & 0x80_u8) != 0_u8
-          shift = 7
-          loop do
-            b = @io.read_byte || raise CodecError.new("Unexpected EOF reading OCF block count")
-            u |= ((b & 0x7F_u8).to_u64 << shift)
-            break if (b & 0x80_u8) == 0_u8
-            shift += 7
-            raise CodecError.new("OCF block count varint overflow") if shift >= 64
-          end
-        end
-        object_count = ((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!)
-        raise CodecError.new("Invalid negative OCF block object_count: #{object_count}") if object_count < 0
+        object_count = read_block_object_count
+        return nil unless object_count
 
         byte_count = BinaryDecoder.read_zigzag_long(@io)
         raise CodecError.new("Invalid negative OCF block byte_count: #{byte_count}") if byte_count < 0

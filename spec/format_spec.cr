@@ -13,6 +13,9 @@ describe Arrow::Avro::Format do
     registry.for_path?("events.parquet").should be_nil
     default_fmt.name.should eq("avro")
     default_fmt.file_extensions.should eq([".avro"])
+    default_fmt.writer_options.codec.should eq(Arrow::Avro::OcfCodec::Null)
+    default_fmt.writer_options.block_rows.should eq(4096)
+    default_fmt.writer_options.batch_size.should eq(4096)
 
     schema = Arrow::Schema.new([
       Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -23,7 +26,8 @@ describe Arrow::Avro::Format do
     [Arrow::Avro::OcfCodec::Null, Arrow::Avro::OcfCodec::Deflate, Arrow::Avro::OcfCodec::Snappy].each do |codec|
       pool = Arrow::MemoryPool.new
       begin
-        fmt : Arrow::File::Format = Arrow::Avro::Format.new(codec: codec, block_rows: 15, batch_size: 20)
+        wopts = Arrow::Avro::WriterOptions.new(codec: codec, block_rows: 15, batch_size: 20)
+        fmt : Arrow::File::Format = Arrow::Avro::Format.new(wopts)
 
         n = 55
         b1 = Arrow::RecordBatch.new(schema, [

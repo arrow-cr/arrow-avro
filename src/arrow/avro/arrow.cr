@@ -979,20 +979,6 @@ module Arrow
       end
 
       @[AlwaysInline]
-      private def decode_decimal_ptr(p : Pointer(UInt8), len : Int32) : Int128
-        return 0_i128 if len == 0
-        raise CodecError.new("Decimal byte length #{len} exceeds 16 bytes for Int128") if len > 16
-        neg = (p[0] & 0x80_u8) != 0_u8
-        acc : UInt128 = neg ? UInt128::MAX : 0_u128
-        i = 0
-        while i < len
-          acc = (acc << 8) | p[i].to_u128
-          i += 1
-        end
-        acc.to_i128!
-      end
-
-      @[AlwaysInline]
       private def decode_field_ptr(
         p : Pointer(UInt8),
         p_end : Pointer(UInt8),
@@ -1065,12 +1051,12 @@ module Arrow
           raise CodecError.new("Negative Avro decimal bytes length: #{len64}") if len64 < 0
           slen = len64.to_i32
           raise CodecError.new("Unexpected EOF reading Avro decimal bytes") if p + slen > p_end
-          builder.set_dec128(row, decode_decimal_ptr(p, slen))
+          builder.set_dec128(row, LogicalTypes.decode_decimal(p, slen))
           p + slen
         when FastFieldKind::DecimalFixed
           fsz = plan.fixed_size
           raise CodecError.new("Unexpected EOF reading Avro decimal fixed(#{fsz})") if p + fsz > p_end
-          builder.set_dec128(row, decode_decimal_ptr(p, fsz))
+          builder.set_dec128(row, LogicalTypes.decode_decimal(p, fsz))
           p + fsz
         when FastFieldKind::Null
           builder.set_null(row)
@@ -1190,56 +1176,40 @@ module Arrow
     end
 
     # Pull-based `Arrow::BatchStream` over an Avro OCF stream, decoding one
-    # batch at a time with bounded memory, projection pushdown, limit,
-    # cancellation, and `Arrow::Stats::ReadMetrics` accounting.
+    # batch at a time with bounded memory, projection pushdown, and block
+    # read metrics. Wrap with `Arrow::File::LimitedBatchStream` for limit,
+    # cooperative cancellation, and row-count metrics.
     class AvroBatchStream
       include Arrow::BatchStream
 
       getter schema : Arrow::Schema
 
       @reader : AvroBatchReader
-      @limit : Int64?
-      @cancellation : Arrow::CancellationToken?
       @metrics : Arrow::Stats::ReadMetrics?
-      @def_sc : ::Deflate::Scratch?
       @cur_payload : Bytes = Bytes.empty
       @cur_ptr : Pointer(UInt8) = Pointer(UInt8).null
       @cur_end : Pointer(UInt8) = Pointer(UInt8).null
       @remaining_in_block : Int64 = 0_i64
-      @emitted : Int64 = 0_i64
       @closed : Bool = false
 
       def initialize(
         @reader : AvroBatchReader,
-        @limit : Int64? = nil,
-        @cancellation : Arrow::CancellationToken? = nil,
         @metrics : Arrow::Stats::ReadMetrics? = nil,
       )
         @schema = @reader.output_schema
-        @def_sc = @reader.ocf.codec.deflate? ? ::Deflate::ScratchPool.acquire : nil
       end
 
       def next_batch : Arrow::RecordBatch?
         return nil if @closed
-        if (lim = @limit) && @emitted >= lim
-          close
-          return nil
-        end
 
-        @cancellation.try(&.check!)
         batch_size = @reader.batch_size
         builders : ::Array(DirectColumnBuilder)? = nil
         cur_rows = 0
 
         begin
           while cur_rows < batch_size
-            if (lim = @limit) && (@emitted + cur_rows) >= lim
-              break
-            end
-
             if @remaining_in_block == 0_i64
-              @cancellation.try(&.check!)
-              res = @reader.ocf.next_block_scratch(@def_sc)
+              res = @reader.ocf.next_block_scratch
               break unless res
               @metrics.try(&.record_row_group_read)
               @remaining_in_block = res[0]
@@ -1249,13 +1219,7 @@ module Arrow
               next if @remaining_in_block == 0_i64
             end
 
-            take64 = Math.min(@remaining_in_block, (batch_size - cur_rows).to_i64)
-            if lim = @limit
-              left = lim - (@emitted + cur_rows)
-              break if left <= 0_i64
-              take64 = Math.min(take64, left)
-            end
-            take = take64.to_i32
+            take = Math.min(@remaining_in_block, (batch_size - cur_rows).to_i64).to_i32
 
             if builders.nil?
               init_cap = Math.min(batch_size, Math.max(take, 1))
@@ -1273,8 +1237,6 @@ module Arrow
           if cur_rows > 0 && (b_ref = builders)
             batch = @reader.finish_builders(b_ref, cur_rows)
             builders = nil
-            @emitted += cur_rows.to_i64
-            @metrics.try(&.record_rows_read(cur_rows))
             return batch
           end
 
@@ -1288,12 +1250,7 @@ module Arrow
       end
 
       def close : Nil
-        return if @closed
         @closed = true
-        if sc = @def_sc
-          @def_sc = nil
-          ::Deflate::ScratchPool.release(sc)
-        end
       end
     end
   end

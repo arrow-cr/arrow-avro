@@ -93,15 +93,24 @@ module Arrow
       end
 
       # Decodes big-endian two's-complement bytes into an unscaled `Int128`.
-      def decode_decimal(bytes : Bytes) : Int128
-        return 0_i128 if bytes.empty?
-        raise CodecError.new("Decimal byte length #{bytes.size} exceeds 16 bytes for Int128") if bytes.size > 16
-        neg = (bytes[0] & 0x80_u8) != 0_u8
+      @[AlwaysInline]
+      def decode_decimal(ptr : Pointer(UInt8), len : Int32) : Int128
+        return 0_i128 if len == 0
+        raise CodecError.new("Decimal byte length #{len} exceeds 16 bytes for Int128") if len > 16
+        neg = (ptr[0] & 0x80_u8) != 0_u8
         acc : UInt128 = neg ? UInt128::MAX : 0_u128
-        bytes.each do |b|
-          acc = (acc << 8) | b.to_u128
+        i = 0
+        while i < len
+          acc = (acc << 8) | ptr[i].to_u128
+          i += 1
         end
         acc.to_i128!
+      end
+
+      # Decodes big-endian two's-complement bytes into an unscaled `Int128`.
+      @[AlwaysInline]
+      def decode_decimal(bytes : Bytes) : Int128
+        decode_decimal(bytes.to_unsafe, bytes.size)
       end
     end
 

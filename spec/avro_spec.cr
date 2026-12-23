@@ -1,5 +1,6 @@
 require "http/server"
 require "./spec_helper"
+require "../src/arrow-avro/schema_registry"
 
 alias AV = Arrow::Avro
 alias C = Arrow
@@ -541,112 +542,6 @@ describe Arrow::Avro do
       ensure
         pool.trim_cache
       end
-    end
-  end
-
-  describe "Apache Iceberg v2 binary Avro manifests" do
-    it "round-trips Iceberg v2 manifest_list (manifest_file) Avro OCF files" do
-      entries = [
-        AV::IcebergManifestListEntry.new(
-          manifest_path: "s3://warehouse/db/tbl/metadata/snap-1-m0.avro",
-          manifest_length: 8192_i64,
-          partition_spec_id: 0_i32,
-          content: AV::IcebergManifestListEntry::CONTENT_DATA,
-          sequence_number: 5_i64,
-          min_sequence_number: 1_i64,
-          added_snapshot_id: 987654321_i64,
-          added_files_count: 12_i32,
-          existing_files_count: 4_i32,
-          deleted_files_count: 1_i32,
-          added_rows_count: 120_000_i64,
-          existing_rows_count: 40_000_i64,
-          deleted_rows_count: 500_i64,
-        ),
-        AV::IcebergManifestListEntry.new(
-          manifest_path: "s3://warehouse/db/tbl/metadata/snap-1-d0.avro",
-          manifest_length: 2048_i64,
-          partition_spec_id: 0_i32,
-          content: AV::IcebergManifestListEntry::CONTENT_DELETES,
-          sequence_number: 5_i64,
-          min_sequence_number: 5_i64,
-          added_snapshot_id: 987654321_i64,
-          added_files_count: 2_i32,
-          existing_files_count: 0_i32,
-          deleted_files_count: 0_i32,
-          added_rows_count: 150_i64,
-          existing_rows_count: 0_i64,
-          deleted_rows_count: 0_i64,
-        ),
-      ]
-
-      ocf_bytes = AV::IcebergManifestListCodec.encode(entries, snapshot_id: 987654321_i64, sequence_number: 5_i64)
-      ocf_bytes[0, 4].should eq(AV::OCF_MAGIC)
-
-      ocf = AV::OcfReader.new(IO::Memory.new(ocf_bytes, writable: false))
-      ocf.metadata_string("format-version").should eq("2")
-      ocf.metadata_string("snapshot-id").should eq("987654321")
-
-      decoded = AV::IcebergManifestListCodec.decode(ocf_bytes)
-      decoded.should eq(entries)
-    end
-
-    it "round-trips Iceberg v2 manifest (manifest_entry) Avro OCF files with bounds and null counts" do
-      lb_id = Bytes.new(8)
-      IO::ByteFormat::LittleEndian.encode(100_i64, lb_id)
-      ub_id = Bytes.new(8)
-      IO::ByteFormat::LittleEndian.encode(999_i64, ub_id)
-
-      entries = [
-        AV::IcebergManifestEntry.new(
-          status: AV::IcebergManifestEntry::STATUS_ADDED,
-          snapshot_id: 42_i64,
-          sequence_number: 7_i64,
-          file_sequence_number: 7_i64,
-          data_file: AV::IcebergDataFile.new(
-            content: AV::IcebergDataFile::CONTENT_DATA,
-            file_path: "s3://warehouse/db/tbl/data/00000-0-part.parquet",
-            file_format: "PARQUET",
-            record_count: 50_000_i64,
-            file_size_in_bytes: 1_048_576_i64,
-            lower_bounds: {1 => lb_id, 2 => "alpha".to_slice},
-            upper_bounds: {1 => ub_id, 2 => "omega".to_slice},
-            null_value_counts: {1 => 0_i64, 2 => 17_i64},
-          ),
-        ),
-        AV::IcebergManifestEntry.new(
-          status: AV::IcebergManifestEntry::STATUS_DELETED,
-          snapshot_id: 42_i64,
-          sequence_number: nil,
-          file_sequence_number: nil,
-          data_file: AV::IcebergDataFile.new(
-            content: AV::IcebergDataFile::CONTENT_DATA,
-            file_path: "s3://warehouse/db/tbl/data/old-part.orc",
-            file_format: "ORC",
-            record_count: 1_000_i64,
-            file_size_in_bytes: 65_536_i64,
-          ),
-        ),
-      ]
-
-      ocf_bytes = AV::IcebergManifestCodec.encode(entries, codec: AV::OcfCodec::Deflate)
-      ocf_bytes[0, 4].should eq(AV::OCF_MAGIC)
-
-      decoded = AV::IcebergManifestCodec.decode(ocf_bytes)
-      decoded.size.should eq(2)
-      decoded[0].status.should eq(AV::IcebergManifestEntry::STATUS_ADDED)
-      decoded[0].snapshot_id.should eq(42_i64)
-      decoded[0].sequence_number.should eq(7_i64)
-      decoded[0].data_file.file_path.should eq("s3://warehouse/db/tbl/data/00000-0-part.parquet")
-      decoded[0].data_file.file_format.should eq("PARQUET")
-      decoded[0].data_file.record_count.should eq(50_000_i64)
-      decoded[0].data_file.file_size_in_bytes.should eq(1_048_576_i64)
-      decoded[0].data_file.lower_bounds.not_nil![1].should eq(lb_id)
-      decoded[0].data_file.upper_bounds.not_nil![2].should eq("omega".to_slice)
-      decoded[0].data_file.null_value_counts.not_nil![2].should eq(17_i64)
-
-      decoded[1].status.should eq(AV::IcebergManifestEntry::STATUS_DELETED)
-      decoded[1].sequence_number.should be_nil
-      decoded[1].data_file.lower_bounds.should be_nil
     end
   end
 end
