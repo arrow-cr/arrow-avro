@@ -5,9 +5,14 @@ require "./ocf"
 module Arrow
   module Avro
     # Maps between Avro 1.11 `Record` schemas and `Arrow::Schema`.
+    #
+    # Handles nullable unions (`["null", T]`), logical types (`date`,
+    # `timestamp-millis`, `timestamp-micros`, `timestamp-nanos`, `decimal`),
+    # and primitive/binary/string conversions in both directions.
     module ArrowSchemaMapper
       extend self
 
+      # Converts a top-level Avro `Record` schema into an `Arrow::Schema`.
       def to_arrow(avro_schema : Schema) : Arrow::Schema
         unless avro_schema.kind.record?
           raise SchemaError.new("Arrow conversion requires a top-level Avro record schema, got #{avro_schema.kind}")
@@ -72,6 +77,7 @@ module Arrow
         end
       end
 
+      # Converts an `Arrow::Schema` into an Avro `Record` schema named `record_name`.
       def from_arrow(arrow_schema : Arrow::Schema, record_name : ::String = "record", namespace : ::String? = nil) : Schema
         fields = arrow_schema.fields.map do |f|
           base = arrow_type_to_avro(f.data_type)
@@ -545,6 +551,16 @@ module Arrow
     end
 
     # Writes `Arrow::RecordBatch`es to Avro OCF bytes, `IO`, or `ObjectStore`.
+    #
+    # ```
+    # io = IO::Memory.new
+    # writer = Arrow::Avro::AvroWriter.new(io, schema, codec: Arrow::Avro::OcfCodec::Snappy)
+    # begin
+    #   writer.write_batch(batch)
+    # ensure
+    #   writer.close
+    # end
+    # ```
     class AvroWriter
       getter arrow_schema : Arrow::Schema
       getter avro_schema : Schema
@@ -557,6 +573,9 @@ module Arrow
       @block_rows : Int32
       @field_plans : ::Array({Schema, Bool, UInt8, UInt8}) # {value_schema, nullable_union, null_tag_byte, val_tag_byte}
 
+      # Creates a streaming `AvroWriter` targeting `io` for `arrow_schema`.
+      #
+      # If `avro_schema` is omitted, it is derived automatically via `ArrowSchemaMapper.from_arrow`.
       def initialize(
         io : IO,
         @arrow_schema : Arrow::Schema,
@@ -580,6 +599,8 @@ module Arrow
         end
       end
 
+      # Encodes all active rows of `batch` (honoring any selection vector) into
+      # OCF blocks and returns the number of rows written.
       def write_batch(batch : Arrow::RecordBatch) : Int64
         n_rows = batch.row_count
         return 0_i64 if n_rows == 0
@@ -634,10 +655,12 @@ module Arrow
         n_rows.to_i64
       end
 
+      # Flushes any remaining data and closes the underlying `OcfWriter`.
       def close : Nil
         @ocf.close
       end
 
+      # Encodes `batches` into an in-memory Avro OCF byte slice.
       def self.write_batches(
         batches : ::Array(Arrow::RecordBatch),
         schema : Arrow::Schema,
@@ -654,6 +677,8 @@ module Arrow
         io.to_slice
       end
 
+      # Encodes `batches` directly to an `ObjectStore` at `path` and returns
+      # total rows written.
       def self.write_to_store(
         store : ::ObjectStore,
         path : ::String,
@@ -796,6 +821,21 @@ module Arrow
     # `Pointer(UInt8)` decoding into pre-sized `AlignedBuffer` / `Utf8ViewArray` builders,
     # with true projection pushdown (non-projected fields skipped directly via pointer
     # arithmetic) and deterministic `MemoryPool` cleanup.
+    #
+    # ```
+    # reader = Arrow::Avro::AvroBatchReader.new(
+    #   IO::Memory.new(bytes, writable: false),
+    #   pool: pool,
+    #   projection: [0, 1],
+    #   batch_size: 4096,
+    # )
+    # batches = reader.read_all
+    # begin
+    #   batches.sum(&.row_count)
+    # ensure
+    #   batches.each(&.release)
+    # end
+    # ```
     class AvroBatchReader
       getter avro_schema : Schema
       getter full_schema : Arrow::Schema
@@ -811,6 +851,8 @@ module Arrow
       @proj_indices : ::Array(Int32)
       @field_plans : ::Array(FieldPlan)
 
+      # Opens an Avro OCF stream on `io` for Arrow batch decoding with optional
+      # column `projection` and target `batch_size`.
       def initialize(
         io : IO,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -862,6 +904,9 @@ module Arrow
         end
       end
 
+      # Decodes and yields `Arrow::RecordBatch`es of up to `#batch_size` rows,
+      # stopping after `fetch` total rows if specified. Caller owns and must
+      # `#release` each yielded batch.
       def each_batch(fetch : Int64? = nil, & : Arrow::RecordBatch ->) : Nil
         emitted = 0_i64
         plans = @field_plans
@@ -923,6 +968,8 @@ module Arrow
         end
       end
 
+      # Collects all decoded `Arrow::RecordBatch`es (up to `fetch` rows if set).
+      # Caller owns and must `#release` each returned batch.
       def read_all(fetch : Int64? = nil) : ::Array(Arrow::RecordBatch)
         batches = [] of Arrow::RecordBatch
         begin
@@ -1192,6 +1239,7 @@ module Arrow
       @remaining_in_block : Int64 = 0_i64
       @closed : Bool = false
 
+      # Wraps an `AvroBatchReader` as a pull-based `Arrow::BatchStream`.
       def initialize(
         @reader : AvroBatchReader,
         @metrics : Arrow::Stats::ReadMetrics? = nil,
@@ -1249,6 +1297,7 @@ module Arrow
         end
       end
 
+      # Marks the batch stream closed so subsequent `#next_batch` calls return `nil`.
       def close : Nil
         @closed = true
       end

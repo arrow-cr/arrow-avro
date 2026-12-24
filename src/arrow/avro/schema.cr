@@ -2,18 +2,23 @@ require "json"
 
 module Arrow
   module Avro
+    # Base exception for all Apache Avro errors raised by `Arrow::Avro`.
     class Error < Arrow::Error
     end
 
+    # Raised when parsing, constructing, or mapping an invalid Avro schema.
     class SchemaError < Error
     end
 
+    # Raised when binary encoding, decoding, OCF framing, or block compression fails.
     class CodecError < Error
     end
 
+    # Raised when Avro writer-to-reader schema resolution or default materialization fails.
     class ResolutionError < Error
     end
 
+    # Avro 1.11 schema type discriminants covering all 8 primitive and 6 complex types.
     enum TypeKind : UInt8
       Null
       Boolean

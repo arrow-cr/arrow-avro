@@ -46,6 +46,24 @@ module Arrow
     end
 
     # `Arrow::File::Format` implementation for Apache Avro Object Container Files (`.avro`).
+    #
+    # ```
+    # format = Arrow::Avro::Format.new(codec: Arrow::Avro::OcfCodec::Snappy)
+    # io = IO::Memory.new
+    # format.write_batches(io, schema, [batch])
+    #
+    # bytes = io.to_slice
+    # meta = format.read_metadata(IO::Memory.new(bytes, writable: false))
+    # batches = format.read_all(
+    #   IO::Memory.new(bytes, writable: false),
+    #   Arrow::File::ReadOptions.new(projection: [0], limit: 10_i64),
+    # )
+    # begin
+    #   batches.sum(&.row_count)
+    # ensure
+    #   batches.each(&.release)
+    # end
+    # ```
     class Format
       include Arrow::File::Format
 

@@ -5,6 +5,7 @@ require "./codec"
 
 module Arrow
   module Avro
+    # Raised when a Confluent Schema Registry request or lookup fails.
     class SchemaRegistryError < Error
     end
 
@@ -137,7 +138,25 @@ module Arrow
     end
 
     # Confluent Schema Registry Wire Format encoder/decoder:
-    # `[magic: 0x00] [schema_id: 4-byte big-endian Int32] [avro binary payload]`
+    # `[magic: 0x00] [schema_id: 4-byte big-endian Int32] [avro binary payload]`.
+    #
+    # Loaded opt-in via `require "arrow-avro/schema_registry"`.
+    #
+    # ```
+    # require "arrow-avro/schema_registry"
+    #
+    # client = Arrow::Avro::InMemorySchemaRegistryClient.new
+    # schema = Arrow::Avro::Schema.record("User", [
+    #   Arrow::Avro::Field.new("id", Arrow::Avro::Schema.long),
+    # ])
+    # bytes = Arrow::Avro::WireCodec.encode_for_subject(
+    #   client,
+    #   "users-value",
+    #   schema,
+    #   {"id" => 1_i64.as(Arrow::Avro::Value)},
+    # )
+    # schema_id, value = Arrow::Avro::WireCodec.decode(bytes, client)
+    # ```
     module WireCodec
       extend self
 

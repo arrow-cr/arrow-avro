@@ -7,6 +7,11 @@ require "./snappy"
 
 module Arrow
   module Avro
+    # Compression codecs supported for Apache Avro Object Container File (OCF) blocks.
+    #
+    # - `Null`: uncompressed blocks
+    # - `Deflate`: raw RFC 1951 deflate via Crystal stdlib `Compress::Deflate`
+    # - `Snappy`: Snappy block framing via `compress-cr/snappy` plus trailing 4-byte IEEE CRC32
     enum OcfCodec : UInt8
       Null
       Deflate
@@ -126,6 +131,8 @@ module Arrow
         write_header
       end
 
+      # Opens an `OcfWriter`, yields it to the block, guarantees `#close`, and
+      # returns the total number of records written.
       def self.open(
         io : IO,
         schema : Schema,
@@ -144,6 +151,8 @@ module Arrow
         writer.records_written
       end
 
+      # Encodes and buffers a single Avro `value`, flushing a compressed OCF
+      # data block whenever the buffer reaches `#sync_interval`.
       def append(value : Value, include_block_size : Bool = false) : Nil
         raise CodecError.new("OcfWriter is already closed") if @closed
         BinaryEncoder.write(@block_buf, @schema, value, include_block_size)
@@ -165,6 +174,7 @@ module Arrow
         @records_written += object_count
       end
 
+      # Flushes any buffered records as a single compressed OCF data block.
       def flush_block : Nil
         return if @block_count == 0_i64
         uncompressed = @block_buf.to_slice
@@ -206,6 +216,7 @@ module Arrow
         end
       end
 
+      # Flushes any remaining buffered records and marks the writer closed.
       def close : Nil
         return if @closed
         flush_block
