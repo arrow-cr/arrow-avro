@@ -1,6 +1,5 @@
 name: arrow-avro
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -23,6 +22,10 @@ dependencies:
   snappy:
     github: compress-cr/snappy
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-avro
+repository: https://github.com/arrow-cr/arrow-avro
+documentation: https://arrow-cr.github.io/arrow-avro
 
 crystal: '>= 1.22.0'
 license: MIT
