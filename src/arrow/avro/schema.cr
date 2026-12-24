@@ -19,22 +19,43 @@ module Arrow
     end
 
     # Avro 1.11 schema type discriminants covering all 8 primitive and 6 complex types.
+    #
+    # ```
+    # kind = Arrow::Avro::TypeKind::Long
+    # kind.avro_name  # => "long"
+    # kind.primitive? # => true
+    # ```
     enum TypeKind : UInt8
+      # Avro `null` primitive type (no value).
       Null
+      # Avro `boolean` primitive type.
       Boolean
+      # Avro 32-bit signed integer (`int`) primitive type.
       Int
+      # Avro 64-bit signed integer (`long`) primitive type.
       Long
+      # Avro 32-bit IEEE 754 floating-point (`float`) primitive type.
       Float
+      # Avro 64-bit IEEE 754 floating-point (`double`) primitive type.
       Double
+      # Avro arbitrary-length byte sequence (`bytes`) primitive type.
       Bytes
+      # Avro UTF-8 character sequence (`string`) primitive type.
       String
+      # Avro fixed-length byte sequence (`fixed`) named type.
       Fixed
+      # Avro named enumeration (`enum`) type.
       Enum
+      # Avro homogeneous array (`array`) complex type.
       Array
+      # Avro string-keyed map (`map`) complex type.
       Map
+      # Avro tagged union (`union`) complex type.
       Union
+      # Avro named record (`record`) complex type.
       Record
 
+      # Returns the canonical Avro JSON schema type name (e.g. `"long"`, `"record"`).
       def avro_name : ::String
         case self
         when .null?    then "null"
@@ -55,22 +76,43 @@ module Arrow
         end
       end
 
+      # Returns `true` if this kind is one of the 8 Avro primitive types.
       def primitive? : Bool
         null? || boolean? || int? || long? || float? || double? || bytes? || string?
       end
     end
 
     # A single field inside an Avro `record` schema.
+    #
+    # ```
+    # field = Arrow::Avro::Field.new(
+    #   "currency",
+    #   Arrow::Avro::Schema.string,
+    #   default: JSON::Any.new("USD"),
+    #   has_default: true,
+    #   aliases: ["ccy"],
+    # )
+    # field.matches_name?("ccy") # => true
+    # ```
     class Field
+      # Field name within its enclosing record.
       getter name : ::String
+      # Avro `Schema` describing this field's value type.
       getter schema : Schema
+      # Optional human-readable documentation string for the field.
       getter doc : ::String?
+      # JSON default value for schema resolution (meaningful when `#has_default?` is `true`).
       getter default : JSON::Any?
+      # Returns `true` if an explicit `default` value (including JSON `null`) was defined.
       getter? has_default : Bool
+      # Alternate field names matched during writer-to-reader schema resolution.
       getter aliases : ::Array(::String)
+      # Optional Avro sort order (`"ascending"`, `"descending"`, or `"ignore"`).
       getter order : ::String?
+      # Any custom non-reserved JSON properties preserved from the field definition.
       getter extra_props : Hash(::String, JSON::Any)?
 
+      # Creates a record `Field` with `name`, `schema`, and optional Avro metadata.
       def initialize(
         @name : ::String,
         @schema : Schema,
@@ -83,10 +125,13 @@ module Arrow
       )
       end
 
+      # Returns `true` if `writer_name` matches `#name` or any entry in `#aliases`.
       def matches_name?(writer_name : ::String) : Bool
         @name == writer_name || @aliases.includes?(writer_name)
       end
 
+      # Serializes this field definition into `json` using `enclosing_ns` and
+      # `seen` to emit compact named type references.
       def to_json(json : JSON::Builder, enclosing_ns : ::String? = nil, seen : Set(::String) = Set(::String).new) : Nil
         json.object do
           json.field "name", @name
@@ -121,6 +166,7 @@ module Arrow
         end
       end
 
+      # Returns `true` if `other` has the same name, schema, default, and aliases.
       def ==(other : Field) : Bool
         @name == other.name &&
           @schema == other.schema &&
@@ -133,24 +179,55 @@ module Arrow
     # Apache Avro 1.11 Schema representation supporting all primitive, complex,
     # named, and logical types (`date`, `timestamp-millis`, `timestamp-micros`,
     # `uuid`, `decimal`).
+    #
+    # ```
+    # schema = Arrow::Avro::Schema.record("Event", [
+    #   Arrow::Avro::Field.new("id", Arrow::Avro::Schema.long),
+    #   Arrow::Avro::Field.new("tag", Arrow::Avro::Schema.nullable(Arrow::Avro::Schema.string)),
+    # ], namespace: "com.example")
+    # schema.fullname # => "com.example.Event"
+    #
+    # parsed = Arrow::Avro::Schema.parse(schema.to_json)
+    # parsed == schema # => true
+    # ```
     class Schema
+      # Discriminant identifying which Avro type this schema represents.
       getter kind : TypeKind
+      # Short name for named types (`record`, `enum`, `fixed`), or `nil` for unnamed types.
       getter name : ::String?
+      # Namespace for named types, or `nil` if unqualified.
       getter namespace : ::String?
+      # Optional human-readable documentation string for `record` or `enum` schemas.
       getter doc : ::String?
+      # Alternate names for named types used during schema resolution.
       getter aliases : ::Array(::String)
+      # Ordered fields for `record` schemas (empty for non-records).
       getter fields : ::Array(Field)
+      # Ordered symbol names for `enum` schemas (empty for non-enums).
       getter symbols : ::Array(::String)
+      # Optional fallback symbol for `enum` schema evolution.
       getter default_symbol : ::String?
+      # Byte width for `fixed` schemas (`0` for non-fixed types).
       getter fixed_size : Int32
+      # Element schema for `array` types, or `nil` otherwise.
       getter items : Schema?
+      # Value schema for `map` types, or `nil` otherwise.
       getter values : Schema?
+      # Member schemas for `union` types (empty for non-unions).
       getter branches : ::Array(Schema)
+      # Optional Avro logical type annotation (e.g. `"date"`, `"timestamp-micros"`, `"decimal"`).
       getter logical_type : ::String?
+      # Total decimal digit precision for `decimal` logical types.
       getter precision : Int32?
+      # Fractional decimal scale for `decimal` logical types.
       getter scale : Int32?
+      # Any custom non-reserved JSON properties preserved from the schema object.
       getter extra_props : Hash(::String, JSON::Any)?
 
+      # Creates a `Schema` directly from its raw structural fields.
+      #
+      # Prefer the convenience constructors (`.record`, `.array`, `.nullable`,
+      # `.decimal`, `.parse`, etc.) for validated schema construction.
       def initialize(
         @kind : TypeKind,
         @name : ::String? = nil,
@@ -173,54 +250,71 @@ module Arrow
 
       # --- Convenience Constructors ---
 
+      # Returns an Avro `null` primitive schema.
       def self.null : Schema
         new(TypeKind::Null)
       end
 
+      # Returns an Avro `boolean` primitive schema.
       def self.boolean : Schema
         new(TypeKind::Boolean)
       end
 
+      # Returns an Avro `int` primitive schema with optional `logical_type`.
       def self.int(logical_type : ::String? = nil) : Schema
         new(TypeKind::Int, logical_type: logical_type)
       end
 
+      # Returns an Avro `long` primitive schema with optional `logical_type`.
       def self.long(logical_type : ::String? = nil) : Schema
         new(TypeKind::Long, logical_type: logical_type)
       end
 
+      # Returns an Avro `float` primitive schema.
       def self.float : Schema
         new(TypeKind::Float)
       end
 
+      # Returns an Avro `double` primitive schema.
       def self.double : Schema
         new(TypeKind::Double)
       end
 
+      # Returns an Avro `bytes` primitive schema with optional logical type metadata.
       def self.bytes(logical_type : ::String? = nil, precision : Int32? = nil, scale : Int32? = nil) : Schema
         new(TypeKind::Bytes, logical_type: logical_type, precision: precision, scale: scale)
       end
 
+      # Returns an Avro `string` primitive schema with optional `logical_type`.
       def self.string(logical_type : ::String? = nil) : Schema
         new(TypeKind::String, logical_type: logical_type)
       end
 
+      # Returns an Avro `date` logical type schema (`int` days since Unix epoch).
       def self.date : Schema
         new(TypeKind::Int, logical_type: "date")
       end
 
+      # Returns an Avro `timestamp-millis` logical type schema (`long` milliseconds since Unix epoch).
       def self.timestamp_millis : Schema
         new(TypeKind::Long, logical_type: "timestamp-millis")
       end
 
+      # Returns an Avro `timestamp-micros` logical type schema (`long` microseconds since Unix epoch).
       def self.timestamp_micros : Schema
         new(TypeKind::Long, logical_type: "timestamp-micros")
       end
 
+      # Returns an Avro `uuid` logical type schema backed by `string`.
       def self.uuid : Schema
         new(TypeKind::String, logical_type: "uuid")
       end
 
+      # Returns an Avro `decimal` logical type schema backed by `bytes` (default)
+      # or `fixed` (when `fixed_name` and `fixed_size` are supplied).
+      #
+      # Raises `SchemaError` if `precision <= 0`, `scale` is outside `0..precision`,
+      # or `fixed_name` is given without `fixed_size`.
       def self.decimal(precision : Int32, scale : Int32 = 0, fixed_name : ::String? = nil, fixed_size : Int32? = nil) : Schema
         raise SchemaError.new("Decimal precision must be > 0, got #{precision}") if precision <= 0
         raise SchemaError.new("Decimal scale must be in 0..#{precision}, got #{scale}") if scale < 0 || scale > precision
@@ -232,6 +326,9 @@ module Arrow
         end
       end
 
+      # Returns an Avro `fixed` named schema of `size` bytes.
+      #
+      # Raises `SchemaError` if `size <= 0`.
       def self.fixed(
         name : ::String,
         size : Int32,
@@ -247,6 +344,9 @@ module Arrow
           logical_type: logical_type, precision: precision, scale: scale)
       end
 
+      # Returns an Avro `enum` named schema with the given `symbols`.
+      #
+      # Raises `SchemaError` if `symbols` is empty or `default_symbol` is not in `symbols`.
       def self.enum(
         name : ::String,
         symbols : ::Array(::String),
@@ -263,24 +363,32 @@ module Arrow
         new(TypeKind::Enum, name: short, namespace: ns, doc: doc, aliases: aliases, symbols: symbols, default_symbol: default_symbol)
       end
 
+      # Returns an Avro `array` schema whose elements conform to `items`.
       def self.array(items : Schema, logical_type : ::String? = nil, extra_props : Hash(::String, JSON::Any)? = nil) : Schema
         new(TypeKind::Array, items: items, logical_type: logical_type, extra_props: extra_props)
       end
 
+      # Returns an Avro `map` schema with string keys and values conforming to `values`.
       def self.map(values : Schema, extra_props : Hash(::String, JSON::Any)? = nil) : Schema
         new(TypeKind::Map, values: values, extra_props: extra_props)
       end
 
+      # Returns an Avro `union` schema combining `branches`.
+      #
+      # Raises `SchemaError` if `branches` is empty.
       def self.union(branches : ::Array(Schema)) : Schema
         raise SchemaError.new("Union must have at least one branch") if branches.empty?
         new(TypeKind::Union, branches: branches)
       end
 
+      # Wraps `inner` in a nullable union `["null", inner]`, returning `inner`
+      # unchanged if it is already a union containing `null`.
       def self.nullable(inner : Schema) : Schema
         return inner if inner.kind.union? && inner.branches.any?(&.kind.null?)
         new(TypeKind::Union, branches: [Schema.null, inner])
       end
 
+      # Returns an Avro `record` named schema containing `fields`.
       def self.record(
         name : ::String,
         fields : ::Array(Field),
@@ -295,6 +403,8 @@ module Arrow
 
       # --- Naming Helpers ---
 
+      # Returns the namespace-qualified fullname (`"namespace.Name"`) for named
+      # types, or `nil` for unnamed types.
       def fullname : ::String?
         n = @name
         return nil unless n
@@ -306,6 +416,7 @@ module Arrow
         end
       end
 
+      # Returns `#aliases` expanded with `#namespace` for unqualified alias names.
       def fullname_aliases : ::Array(::String)
         @aliases.map do |a|
           if a.includes?('.') || @namespace.nil? || @namespace.not_nil!.empty?
@@ -316,6 +427,8 @@ module Arrow
         end
       end
 
+      # Returns `true` if this named reader schema matches `writer` by `#fullname`
+      # or `#fullname_aliases`.
       def matches_named?(writer : Schema) : Bool
         wf = writer.fullname
         rf = self.fullname
@@ -324,28 +437,42 @@ module Arrow
         fullname_aliases.includes?(wf)
       end
 
+      # Returns `true` if this schema is a 2-branch union with one `null` branch
+      # and one non-null branch (e.g. `["null", "string"]`).
       def nullable_union? : Bool
         @kind.union? && @branches.size == 2 &&
           ((@branches[0].kind.null? && !@branches[1].kind.null?) ||
             (@branches[1].kind.null? && !@branches[0].kind.null?))
       end
 
+      # Returns the non-null branch of a `#nullable_union?` schema, or `nil` otherwise.
       def non_null_branch : Schema?
         return nil unless nullable_union?
         @branches[0].kind.null? ? @branches[1] : @branches[0]
       end
 
+      # Returns the zero-based index of the `null` branch if this is a union
+      # containing `null`, or `nil` otherwise.
       def null_branch_index : Int32?
         return nil unless @kind.union?
         @branches.index(&.kind.null?)
       end
 
+      # Finds and returns the record `Field` named `name`, or `nil` if not found.
       def field(name : ::String) : Field?
         @fields.find { |f| f.name == name }
       end
 
       # --- Parsing (Avro 1.11 JSON Schema) ---
 
+      # Parses an Avro 1.11 JSON schema string into a `Schema`.
+      #
+      # Raises `SchemaError` if `json_str` is invalid JSON or violates Avro schema rules.
+      #
+      # ```
+      # schema = Arrow::Avro::Schema.parse(%({"type":"record","name":"Ping","fields":[{"name":"seq","type":"int"}]}))
+      # schema.fullname # => "Ping"
+      # ```
       def self.parse(json_str : ::String) : Schema
         any = JSON.parse(json_str)
         named = {} of ::String => Schema
@@ -354,6 +481,9 @@ module Arrow
         raise SchemaError.new("Invalid Avro schema JSON: #{ex.message}")
       end
 
+      # Constructs a `Schema` from an already-parsed `JSON::Any` value, using
+      # `enclosing_ns` for namespace inheritance and `named` to resolve named
+      # type references.
       def self.from_json_any(
         any : JSON::Any,
         enclosing_ns : ::String? = nil,
@@ -600,12 +730,15 @@ module Arrow
 
       # --- JSON Serialization ---
 
+      # Serializes this schema to its Avro 1.11 JSON string representation.
       def to_json : ::String
         JSON.build do |json|
           to_json(json)
         end
       end
 
+      # Streams this schema's Avro 1.11 JSON representation into `json`, emitting
+      # compact named type references for any fullname already recorded in `seen`.
       def to_json(json : JSON::Builder, enclosing_ns : ::String? = nil, seen : Set(::String) = Set(::String).new) : Nil
         case @kind
         when .null?, .boolean?, .int?, .long?, .float?, .double?, .bytes?, .string?
@@ -741,6 +874,7 @@ module Arrow
         end
       end
 
+      # Returns `true` if `other` is structurally equal to this schema.
       def ==(other : Schema) : Bool
         return true if same?(other)
         return false unless @kind == other.kind && @logical_type == other.logical_type &&
@@ -765,6 +899,7 @@ module Arrow
         end
       end
 
+      # Writes the JSON schema representation of this schema to `io`.
       def to_s(io : IO) : Nil
         io << to_json
       end

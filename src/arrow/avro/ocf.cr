@@ -12,11 +12,21 @@ module Arrow
     # - `Null`: uncompressed blocks
     # - `Deflate`: raw RFC 1951 deflate via Crystal stdlib `Compress::Deflate`
     # - `Snappy`: Snappy block framing via `compress-cr/snappy` plus trailing 4-byte IEEE CRC32
+    #
+    # ```
+    # codec = Arrow::Avro::OcfCodec.from_avro_name("snappy")
+    # compressed = codec.compress("hello world".to_slice)
+    # codec.decompress(compressed) # => "hello world".to_slice
+    # ```
     enum OcfCodec : UInt8
+      # No compression (`"null"`).
       Null
+      # RFC 1951 raw DEFLATE compression (`"deflate"`).
       Deflate
+      # Snappy compression with trailing 4-byte IEEE CRC32 checksum (`"snappy"`).
       Snappy
 
+      # Returns the canonical Avro OCF `avro.codec` metadata name for this codec.
       def avro_name : ::String
         case self
         when .null?    then "null"
@@ -26,6 +36,10 @@ module Arrow
         end
       end
 
+      # Parses an Avro OCF `avro.codec` metadata name (`"null"`, `""`, `"deflate"`,
+      # or `"snappy"`) into an `OcfCodec`.
+      #
+      # Raises `CodecError` for unsupported codec names.
       def self.from_avro_name(name : ::String) : OcfCodec
         case name
         when "null", "" then Null
@@ -35,6 +49,9 @@ module Arrow
         end
       end
 
+      # Compresses an `uncompressed` OCF block payload according to this codec.
+      #
+      # Raises `CodecError` if compression fails.
       def compress(uncompressed : Bytes) : Bytes
         case self
         when .null?
@@ -54,6 +71,9 @@ module Arrow
         end
       end
 
+      # Decompresses a `compressed` OCF block payload according to this codec.
+      #
+      # Raises `CodecError` if decompression or checksum verification fails.
       def decompress(compressed : Bytes) : Bytes
         case self
         when .null?
@@ -74,27 +94,59 @@ module Arrow
 
     # Apache Avro 1.11 Object Container File (OCF) magic bytes: `Obj\x01`.
     OCF_MAGIC = Bytes['O'.ord.to_u8, 'b'.ord.to_u8, 'j'.ord.to_u8, 1_u8]
+    # Byte length (`16`) of the random OCF synchronization marker written after the header and each block.
     SYNC_SIZE = 16
 
     # Raw decompressed OCF data block.
+    #
+    # ```
+    # reader = Arrow::Avro::OcfReader.new(io)
+    # while block = reader.next_block
+    #   block.object_count # => number of records in this block
+    #   block.payload.size # => uncompressed Avro binary payload size
+    # end
+    # ```
     struct OcfBlock
+      # Number of Avro objects encoded inside `#payload`.
       getter object_count : Int64
+      # Decompressed Avro binary payload containing `#object_count` concatenated records.
       getter payload : Bytes
 
+      # Creates an `OcfBlock` holding `object_count` records in `payload`.
       def initialize(@object_count : Int64, @payload : Bytes)
       end
     end
 
     # Streaming writer for Apache Avro Object Container Files (`.avro`).
+    #
+    # ```
+    # schema = Arrow::Avro::Schema.record("Metric", [
+    #   Arrow::Avro::Field.new("host", Arrow::Avro::Schema.string),
+    #   Arrow::Avro::Field.new("val", Arrow::Avro::Schema.double),
+    # ])
+    # io = IO::Memory.new
+    # written = Arrow::Avro::OcfWriter.open(io, schema, codec: Arrow::Avro::OcfCodec::Snappy) do |w|
+    #   w.append(Hash(String, Arrow::Avro::Value){"host" => "node-1", "val" => 42.5})
+    # end
+    # written # => 1_i64
+    # ```
     class OcfWriter
+      # Default uncompressed byte threshold (`65_536`) before flushing an OCF data block.
       DEFAULT_SYNC_INTERVAL = 64 * 1024
 
+      # Avro writer schema embedded in the OCF `avro.schema` header entry.
       getter schema : Schema
+      # Compression codec applied to each OCF data block.
       getter codec : OcfCodec
+      # 16-byte synchronization marker written after the header and each block.
       getter sync_marker : Bytes
+      # OCF header metadata entries (`key => raw bytes`).
       getter metadata : Hash(::String, Bytes)
+      # Uncompressed byte threshold that triggers automatic `#flush_block`.
       getter sync_interval : Int32
+      # Total number of records written so far.
       getter records_written : Int64 = 0_i64
+      # Returns `true` after `#close` has been called.
       getter? closed : Bool = false
 
       @io : IO
@@ -104,6 +156,11 @@ module Arrow
       @snappy_buf : Bytes = Bytes.empty
       @deflate_io : IO::Memory? = nil
 
+      # Creates an `OcfWriter` targeting `io` and immediately writes the OCF file header.
+      #
+      # Custom `metadata` entries may be passed alongside the automatically populated
+      # `avro.schema` and `avro.codec` entries. Raises `CodecError` if an explicit
+      # `sync_marker` is not `SYNC_SIZE` bytes.
       def initialize(
         @io : IO,
         @schema : Schema,
@@ -239,11 +296,22 @@ module Arrow
     end
 
     # Streaming reader for Apache Avro Object Container Files (`.avro`).
+    #
+    # ```
+    # reader = Arrow::Avro::OcfReader.new(IO::Memory.new(bytes, writable: false))
+    # reader.codec # => Arrow::Avro::OcfCodec::Snappy
+    # rows = reader.read_all
+    # ```
     class OcfReader
+      # Writer schema parsed from the OCF `avro.schema` header entry.
       getter schema : Schema
+      # Optional reader schema for Avro schema evolution during `#each` and `#read_all`.
       getter reader_schema : Schema?
+      # Block compression codec parsed from the OCF `avro.codec` header entry.
       getter codec : OcfCodec
+      # Raw OCF header metadata entries (`key => value bytes`).
       getter metadata : Hash(::String, Bytes)
+      # 16-byte synchronization marker verified after each data block.
       getter sync_marker : Bytes
 
       @io : IO
@@ -251,6 +319,12 @@ module Arrow
       @decomp_scratch : Bytes = Bytes.empty
       @deflate_io : IO::Memory? = nil
 
+      # Opens an `OcfReader` on `io` and parses the OCF header, schema, codec,
+      # and sync marker.
+      #
+      # If `reader_schema` is provided, `#each` and `#read_all` resolve records
+      # from `#schema` into `reader_schema`. Raises `CodecError` on invalid or
+      # truncated headers.
       def initialize(@io : IO, @reader_schema : Schema? = nil)
         magic = Bytes.new(4)
         begin
@@ -291,6 +365,7 @@ module Arrow
         @codec = codec_bytes ? OcfCodec.from_avro_name(::String.new(codec_bytes)) : OcfCodec::Null
       end
 
+      # Returns the UTF-8 string value of OCF header metadata entry `key`, or `nil` if absent.
       def metadata_string(key : ::String) : ::String?
         @metadata[key]?.try { |b| ::String.new(b) }
       end
@@ -313,8 +388,7 @@ module Arrow
         end
       end
 
-      # Reads and decompresses the next OCF block using reusable internal scratch
-      # buffers (valid until the next call). Returns `nil` at EOF.
+      # :nodoc:
       protected def next_block_scratch : {Int64, Bytes}?
         res = read_raw_block_header_and_compressed(reuse_comp_buf: true)
         return nil unless res
@@ -509,12 +583,15 @@ module Arrow
         {object_count, compressed}
       end
 
+      # Iterates over every remaining decompressed `OcfBlock` in the container.
       def each_block(& : OcfBlock ->) : Nil
         while block = next_block
           yield block
         end
       end
 
+      # Decodes and yields each Avro `Value` in the container, applying
+      # `#reader_schema` resolution when configured.
       def each(& : Value ->) : Nil
         rs = @reader_schema
         each_block do |block|
@@ -531,6 +608,7 @@ module Arrow
         end
       end
 
+      # Decodes and returns all remaining Avro `Value`s in the container as an array.
       def read_all : ::Array(Value)
         out = ::Array(Value).new
         each { |v| out << v }

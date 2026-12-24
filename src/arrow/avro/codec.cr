@@ -3,47 +3,91 @@ require "./schema"
 module Arrow
   module Avro
     # Explicit branch wrapper for ambiguous multi-branch Avro unions.
+    #
+    # Use `UnionValue` when a union contains multiple branches that map to the
+    # same Crystal type (for example, two different `record` or `fixed` schemas).
+    #
+    # ```
+    # union = Arrow::Avro::Schema.union([Arrow::Avro::Schema.null, Arrow::Avro::Schema.string])
+    # wrapped = Arrow::Avro::UnionValue.new(1, "hello")
+    # bytes = Arrow::Avro::BinaryEncoder.encode(union, wrapped)
+    # Arrow::Avro::BinaryDecoder.decode(union, bytes) # => "hello"
+    # ```
     class UnionValue
+      # Zero-based index of the selected branch in the target union schema.
       getter branch_index : Int32
+      # Underlying Avro value to encode for the selected branch.
       getter value : Value
 
+      # Creates a `UnionValue` binding `value` to `branch_index`.
       def initialize(@branch_index : Int32, @value : Value)
       end
 
+      # Returns `true` if `other` has the same `#branch_index` and `#value`.
       def ==(other : UnionValue) : Bool
         @branch_index == other.branch_index && @value == other.value
       end
     end
 
+    # Dynamic Crystal representation of any decoded or encodable Avro 1.11 value.
+    #
+    # Maps Avro types to Crystal types as follows:
+    # - `null` -> `Nil`
+    # - `boolean` -> `Bool`
+    # - `int` -> `Int32`
+    # - `long` -> `Int64`
+    # - `float` -> `Float32`
+    # - `double` -> `Float64`
+    # - `bytes` / `fixed` -> `Bytes`
+    # - `string` / `enum` -> `String`
+    # - `array` -> `Array(Value)`
+    # - `map` / `record` -> `Hash(String, Value)`
+    # - explicit union branch -> `UnionValue`
     alias Value = Nil | Bool | Int32 | Int64 | Float32 | Float64 | Bytes | ::String | ::Array(Value) | Hash(::String, Value) | UnionValue
 
     # Helpers for Avro 1.11 logical types (`date`, `timestamp-millis`,
     # `timestamp-micros`, `uuid`, `decimal`).
+    #
+    # ```
+    # days = Arrow::Avro::LogicalTypes.encode_date(Time.utc(2026, 7, 15))
+    # Arrow::Avro::LogicalTypes.decode_date(days) # => 2026-07-15 00:00:00 UTC
+    #
+    # raw = Arrow::Avro::LogicalTypes.encode_decimal(12345_i128)
+    # Arrow::Avro::LogicalTypes.decode_decimal(raw) # => 12345_i128
+    # ```
     module LogicalTypes
       extend self
 
+      # Unix epoch (`1970-01-01 00:00:00 UTC`) used as the reference origin for
+      # Avro date and timestamp logical types.
       EPOCH = Time.utc(1970, 1, 1)
 
+      # Encodes `time` as days since the Unix epoch (`1970-01-01`) for Avro `date`.
       def encode_date(time : Time) : Int32
         ((time.to_unix) // 86_400_i64).to_i32
       end
 
+      # Decodes Avro `date` `days` since the Unix epoch into a UTC `Time`.
       def decode_date(days : Int32) : Time
         Time.unix(days.to_i64 * 86_400_i64).to_utc
       end
 
+      # Encodes `time` as milliseconds since the Unix epoch for Avro `timestamp-millis`.
       def encode_timestamp_millis(time : Time) : Int64
         time.to_unix_ms
       end
 
+      # Decodes Avro `timestamp-millis` `millis` since the Unix epoch into a UTC `Time`.
       def decode_timestamp_millis(millis : Int64) : Time
         Time.unix_ms(millis).to_utc
       end
 
+      # Encodes `time` as microseconds since the Unix epoch for Avro `timestamp-micros`.
       def encode_timestamp_micros(time : Time) : Int64
         time.to_unix * 1_000_000_i64 + (time.nanosecond // 1_000).to_i64
       end
 
+      # Decodes Avro `timestamp-micros` `micros` since the Unix epoch into a UTC `Time`.
       def decode_timestamp_micros(micros : Int64) : Time
         secs = micros >= 0 ? (micros // 1_000_000_i64) : ((micros - 999_999_i64) // 1_000_000_i64)
         rem_us = (micros - secs * 1_000_000_i64).to_i32
@@ -115,21 +159,35 @@ module Arrow
     end
 
     # Low-level Avro 1.11 binary primitive & schema-driven encoder.
+    #
+    # ```
+    # schema = Arrow::Avro::Schema.record("User", [
+    #   Arrow::Avro::Field.new("id", Arrow::Avro::Schema.long),
+    #   Arrow::Avro::Field.new("name", Arrow::Avro::Schema.string),
+    # ])
+    # bytes = Arrow::Avro::BinaryEncoder.encode(
+    #   schema,
+    #   Hash(String, Arrow::Avro::Value){"id" => 42_i64, "name" => "Alice"},
+    # )
+    # ```
     module BinaryEncoder
       extend self
 
+      # Writes a 32-bit signed integer to `io` using Avro zig-zag varint encoding.
       @[AlwaysInline]
       def write_zigzag_int(io : IO, value : Int32) : Nil
         u = ((value.to_u32! << 1) ^ (value >> 31).to_u32!)
         write_uvarint32(io, u)
       end
 
+      # Writes a 64-bit signed integer to `io` using Avro zig-zag varint encoding.
       @[AlwaysInline]
       def write_zigzag_long(io : IO, value : Int64) : Nil
         u = ((value.to_u64! << 1) ^ (value >> 63).to_u64!)
         write_uvarint64(io, u)
       end
 
+      # Writes an unsigned 32-bit base-128 varint to `io`.
       @[AlwaysInline]
       def write_uvarint32(io : IO, v : UInt32) : Nil
         n = v
@@ -140,6 +198,7 @@ module Arrow
         io.write_byte(n.to_u8)
       end
 
+      # Writes an unsigned 64-bit base-128 varint to `io`.
       @[AlwaysInline]
       def write_uvarint64(io : IO, v : UInt64) : Nil
         n = v
@@ -150,27 +209,32 @@ module Arrow
         io.write_byte(n.to_u8)
       end
 
+      # Writes a single-byte Avro boolean (`0x01` for `true`, `0x00` for `false`) to `io`.
       @[AlwaysInline]
       def write_boolean(io : IO, value : Bool) : Nil
         io.write_byte(value ? 1_u8 : 0_u8)
       end
 
+      # Writes a 32-bit IEEE 754 little-endian float to `io`.
       @[AlwaysInline]
       def write_float(io : IO, value : Float32) : Nil
         io.write_bytes(value, IO::ByteFormat::LittleEndian)
       end
 
+      # Writes a 64-bit IEEE 754 little-endian double to `io`.
       @[AlwaysInline]
       def write_double(io : IO, value : Float64) : Nil
         io.write_bytes(value, IO::ByteFormat::LittleEndian)
       end
 
+      # Writes an Avro `bytes` value (zig-zag long byte length followed by raw bytes) to `io`.
       @[AlwaysInline]
       def write_bytes(io : IO, value : Bytes) : Nil
         write_zigzag_long(io, value.size.to_i64)
         io.write(value) unless value.empty?
       end
 
+      # Writes an Avro UTF-8 `string` value (zig-zag long byte length followed by UTF-8 bytes) to `io`.
       @[AlwaysInline]
       def write_string(io : IO, value : ::String) : Nil
         slice = value.to_slice
@@ -178,12 +242,20 @@ module Arrow
         io.write(slice) unless slice.empty?
       end
 
+      # Encodes `value` according to `schema` and returns the resulting Avro binary bytes.
+      #
+      # When `include_block_size` is `true`, array and map blocks emit negative item
+      # counts followed by their byte length so decoders can skip blocks in O(1).
       def encode(schema : Schema, value : Value, include_block_size : Bool = false) : Bytes
         io = IO::Memory.new(64)
         write(io, schema, value, include_block_size)
         io.to_slice
       end
 
+      # Writes `value` encoded according to `schema` directly to `io`.
+      #
+      # Raises `CodecError` if `value` does not match `schema` or a required record
+      # field is missing without a default value.
       def write(io : IO, schema : Schema, value : Value, include_block_size : Bool = false) : Nil
         case schema.kind
         when .null?
@@ -360,9 +432,19 @@ module Arrow
     end
 
     # Converts Avro JSON `default` values into Avro `Value` instances.
+    #
+    # ```
+    # val = Arrow::Avro::DefaultValue.materialize(Arrow::Avro::Schema.string, JSON::Any.new("USD"))
+    # val # => "USD"
+    # ```
     module DefaultValue
       extend self
 
+      # Materializes a JSON `default` value `json_val` according to `schema`.
+      #
+      # For union schemas, `json_val` is materialized against the first branch per
+      # the Avro 1.11 specification. Raises `ResolutionError` if `json_val` is not
+      # valid for `schema`.
       def materialize(schema : Schema, json_val : JSON::Any?) : Value
         case schema.kind
         when .null?
@@ -449,9 +531,21 @@ module Arrow
 
     # Low-level Avro 1.11 binary decoder, zero-allocation skipper, and full
     # writer-to-reader schema resolution/evolution engine.
+    #
+    # ```
+    # schema = Arrow::Avro::Schema.int
+    # bytes = Arrow::Avro::BinaryEncoder.encode(schema, 42_i32)
+    # Arrow::Avro::BinaryDecoder.decode(schema, bytes) # => 42_i32
+    #
+    # # Schema evolution (int -> long promotion):
+    # Arrow::Avro::BinaryDecoder.decode(schema, bytes, reader_schema: Arrow::Avro::Schema.long) # => 42_i64
+    # ```
     module BinaryDecoder
       extend self
 
+      # Reads an unsigned 64-bit base-128 varint from `io`.
+      #
+      # Raises `CodecError` on EOF or varint overflow.
       @[AlwaysInline]
       def read_uvarint64(io : IO) : UInt64
         result = 0_u64
@@ -465,6 +559,9 @@ module Arrow
         end
       end
 
+      # Reads a zig-zag varint encoded 32-bit signed integer (`int`) from `io`.
+      #
+      # Raises `CodecError` on EOF or if the value exceeds 32-bit range.
       @[AlwaysInline]
       def read_zigzag_int(io : IO) : Int32
         u = read_uvarint64(io)
@@ -473,18 +570,21 @@ module Arrow
         ((u32 >> 1).to_i32!) ^ -((u32 & 1_u32).to_i32!)
       end
 
+      # Reads a zig-zag varint encoded 64-bit signed integer (`long`) from `io`.
       @[AlwaysInline]
       def read_zigzag_long(io : IO) : Int64
         u = read_uvarint64(io)
         ((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!)
       end
 
+      # Reads a single-byte Avro `boolean` from `io`.
       @[AlwaysInline]
       def read_boolean(io : IO) : Bool
         b = io.read_byte || raise CodecError.new("Unexpected EOF reading Avro boolean")
         b != 0_u8
       end
 
+      # Reads a 32-bit IEEE 754 little-endian `float` from `io`.
       @[AlwaysInline]
       def read_float(io : IO) : Float32
         io.read_bytes(Float32, IO::ByteFormat::LittleEndian)
@@ -492,6 +592,7 @@ module Arrow
         raise CodecError.new("Unexpected EOF reading Avro float")
       end
 
+      # Reads a 64-bit IEEE 754 little-endian `double` from `io`.
       @[AlwaysInline]
       def read_double(io : IO) : Float64
         io.read_bytes(Float64, IO::ByteFormat::LittleEndian)
@@ -499,6 +600,7 @@ module Arrow
         raise CodecError.new("Unexpected EOF reading Avro double")
       end
 
+      # Reads a length-prefixed Avro `bytes` value from `io`.
       def read_bytes(io : IO) : Bytes
         len = read_zigzag_long(io)
         raise CodecError.new("Negative Avro bytes length: #{len}") if len < 0
@@ -510,6 +612,7 @@ module Arrow
         raise CodecError.new("Unexpected EOF reading Avro bytes")
       end
 
+      # Reads a length-prefixed UTF-8 Avro `string` value from `io`.
       def read_string(io : IO) : ::String
         len = read_zigzag_long(io)
         raise CodecError.new("Negative Avro string length: #{len}") if len < 0
@@ -522,6 +625,7 @@ module Arrow
         raise CodecError.new("Unexpected EOF reading Avro string")
       end
 
+      # Reads exactly `size` raw bytes for an Avro `fixed` schema from `io`.
       def read_fixed(io : IO, size : Int32) : Bytes
         return Bytes.empty if size == 0
         buf = Bytes.new(size)
@@ -531,6 +635,10 @@ module Arrow
         raise CodecError.new("Unexpected EOF reading Avro fixed(#{size})")
       end
 
+      # Decodes a single Avro `Value` from `data` written with `schema`.
+      #
+      # When `reader_schema` is provided, applies full Avro 1.11 schema evolution
+      # via `#read_resolved`.
       def decode(schema : Schema, data : Bytes, reader_schema : Schema? = nil) : Value
         io = IO::Memory.new(data, writable: false)
         if rs = reader_schema
@@ -540,6 +648,7 @@ module Arrow
         end
       end
 
+      # Reads and decodes a single Avro `Value` conforming to `schema` from `io`.
       def read(io : IO, schema : Schema) : Value
         case schema.kind
         when .null?    then nil
@@ -677,6 +786,13 @@ module Arrow
 
       # --- Avro 1.11 Schema Resolution (WriterSchema -> ReaderSchema) ---
 
+      # Reads an Avro value written with `writer` schema from `io` and resolves
+      # it into `reader` schema per Avro 1.11 resolution rules.
+      #
+      # Supports numeric and string/bytes promotions, record field reordering,
+      # field aliases, skipping removed fields, materializing defaults for newly
+      # added fields, enum default symbols, and union branch matching.
+      # Raises `ResolutionError` if `writer` and `reader` are incompatible.
       def read_resolved(io : IO, writer : Schema, reader : Schema) : Value
         # Fast path when identical
         return read(io, writer) if writer.same?(reader)

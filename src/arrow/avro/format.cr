@@ -4,11 +4,26 @@ require "./arrow"
 module Arrow
   module Avro
     # Writer and reader batching options for `Arrow::Avro::Format`.
+    #
+    # ```
+    # opts = Arrow::Avro::WriterOptions.new(
+    #   codec: Arrow::Avro::OcfCodec::Snappy,
+    #   block_rows: 2048,
+    #   batch_size: 4096,
+    # )
+    # fmt = Arrow::Avro::Format.new(opts)
+    # ```
     struct WriterOptions
+      # Compression codec used when writing Avro OCF blocks.
       getter codec : OcfCodec
+      # Maximum number of rows buffered per OCF data block when writing.
       getter block_rows : Int32
+      # Target number of rows per `Arrow::RecordBatch` when reading.
       getter batch_size : Int32
 
+      # Creates writer/reader options for `Arrow::Avro::Format`.
+      #
+      # Raises `ArgumentError` if `block_rows` or `batch_size` is not positive.
       def initialize(
         @codec : OcfCodec = OcfCodec::Null,
         @block_rows : Int32 = 4096,
@@ -20,16 +35,32 @@ module Arrow
     end
 
     # Parsed Avro OCF file metadata implementing `Arrow::File::Metadata`.
+    #
+    # ```
+    # fmt = Arrow::Avro::Format.new
+    # meta = fmt.read_metadata(IO::Memory.new(bytes, writable: false))
+    # meta.row_count   # => total rows across all OCF blocks
+    # meta.block_count # => number of OCF data blocks
+    # meta.codec       # => Arrow::Avro::OcfCodec::Snappy
+    # meta.avro_schema # => Arrow::Avro::Schema
+    # ```
     struct FileMetadata
       include Arrow::File::Metadata
 
+      # Mapped `Arrow::Schema` corresponding to `#avro_schema`.
       getter schema : Arrow::Schema
+      # Original Avro record schema stored in the file's `avro.schema` header entry.
       getter avro_schema : Schema
+      # OCF block compression codec declared in the file header.
       getter codec : OcfCodec
+      # Total number of records across all OCF data blocks.
       getter row_count : Int64
+      # Total number of OCF data blocks in the file.
       getter block_count : Int32
+      # Raw OCF header metadata entries (`key => value bytes`).
       getter metadata : Hash(::String, Bytes)
 
+      # Creates a `FileMetadata` instance from parsed Avro OCF header and block scan results.
       def initialize(
         @schema : Arrow::Schema,
         @avro_schema : Schema,
@@ -40,6 +71,7 @@ module Arrow
       )
       end
 
+      # Returns `#block_count` as the `Arrow::File::Metadata` row-group count.
       def row_group_count : Int32
         @block_count
       end
@@ -67,11 +99,14 @@ module Arrow
     class Format
       include Arrow::File::Format
 
+      # Configured writer and reader batching options.
       getter writer_options : WriterOptions
 
+      # Creates an Avro `Format` using the given `writer_options`.
       def initialize(@writer_options : WriterOptions = WriterOptions.new)
       end
 
+      # Creates an Avro `Format` with explicit `codec`, `block_rows`, and `batch_size`.
       def initialize(
         *,
         codec : OcfCodec,
@@ -81,26 +116,33 @@ module Arrow
         @writer_options = WriterOptions.new(codec: codec, block_rows: block_rows, batch_size: batch_size)
       end
 
+      # Returns the configured OCF compression codec.
       def codec : OcfCodec
         @writer_options.codec
       end
 
+      # Returns the configured maximum rows per OCF block when writing.
       def block_rows : Int32
         @writer_options.block_rows
       end
 
+      # Returns the configured target rows per Arrow `RecordBatch` when reading.
       def batch_size : Int32
         @writer_options.batch_size
       end
 
+      # Returns the canonical format name (`"avro"`).
       def name : ::String
         "avro"
       end
 
+      # Returns recognized file extensions (`[".avro"]`).
       def file_extensions : ::Array(::String)
         [".avro"]
       end
 
+      # Reads the Avro OCF header and scans block headers in `io` without
+      # decompressing payloads, returning `FileMetadata`.
       def read_metadata(io : IO) : FileMetadata
         reader = OcfReader.new(io)
         arrow_schema = ArrowSchemaMapper.to_arrow(reader.schema)
@@ -115,6 +157,8 @@ module Arrow
         )
       end
 
+      # Opens a streaming `Arrow::BatchStream` over `io`, honoring column projection,
+      # row limits, predicate pruning, cooperative cancellation, and `ReadMetrics`.
       def open_stream(io : IO, options : Arrow::File::ReadOptions) : Arrow::BatchStream
         options.cancellation.try(&.check!)
 
@@ -140,6 +184,7 @@ module Arrow
         )
       end
 
+      # Writes all `batches` conforming to `schema` to `io` as an Avro OCF file.
       def write_batches(io : IO, schema : Arrow::Schema, batches : ::Array(Arrow::RecordBatch)) : Nil
         writer = AvroWriter.new(io, schema, codec: @writer_options.codec, block_rows: @writer_options.block_rows)
         begin
@@ -149,6 +194,8 @@ module Arrow
         end
       end
 
+      # Consumes `stream` (releasing each batch) and writes its rows to `io` as
+      # an Avro OCF file, returning the total number of rows written.
       def write_stream(io : IO, stream : Arrow::BatchStream) : Int64
         writer = AvroWriter.new(io, stream.schema, codec: @writer_options.codec, block_rows: @writer_options.block_rows)
         total_rows = 0_i64

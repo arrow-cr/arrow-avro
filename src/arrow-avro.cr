@@ -10,6 +10,7 @@ require "./arrow/avro/ocf"
 require "./arrow/avro/arrow"
 require "./arrow/avro/format"
 
+# Apache Arrow for Crystal namespace.
 module Arrow
   # Pure-Crystal Apache Avro 1.11 codec, Object Container File (OCF) reader/writer,
   # and Apache Arrow streaming converter (`Arrow::File::Format` implementation).
@@ -45,6 +46,7 @@ module Arrow
   # end
   # ```
   module Avro
+    # Current version of the `arrow-avro` shard.
     VERSION = "0.1.0"
   end
 end
