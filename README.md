@@ -19,7 +19,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-avro:
     github: arrow-cr/arrow-avro
-    branch: main
+    version: ~> 1.0.0
 ```
 
 ## Quick Example
