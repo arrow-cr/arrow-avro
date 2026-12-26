@@ -49,6 +49,6 @@ module Arrow
   # ```
   module Avro
     # Current version of the `arrow-avro` shard.
-    VERSION = "1.0.1"
+    VERSION = "1.0.2"
   end
 end
