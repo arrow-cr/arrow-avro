@@ -5,6 +5,36 @@ require "../src/arrow-avro/schema_registry"
 alias AV = Arrow::Avro
 alias C = Arrow
 
+# Renders values with their types: i and l for int and long, f and d for the bits of
+# float and double, s and b for text and bytes in hexadecimal, and n for null.
+private def describe_value(io : IO, value : Arrow::Avro::Value) : Nil
+  case value
+  when Nil     then io << 'n'
+  when Bool    then io << value
+  when Int32   then io << 'i' << value
+  when Int64   then io << 'l' << value
+  when Float32 then io << 'f' << value.unsafe_as(UInt32).to_s(16)
+  when Float64 then io << 'd' << value.unsafe_as(UInt64).to_s(16)
+  when Bytes   then io << 'b' << value.hexstring
+  when String  then io << 's' << value.to_slice.hexstring
+  when Array
+    io << '['
+    value.each do |item|
+      describe_value(io, item)
+      io << ','
+    end
+    io << ']'
+  when Hash
+    io << '{'
+    value.keys.sort!.each do |key|
+      io << key << ':'
+      describe_value(io, value[key])
+      io << ','
+    end
+    io << '}'
+  end
+end
+
 describe Arrow::Avro do
   describe "Schema parsing and serialization" do
     it "parses and round-trips all primitive, complex, named, and logical types" do
@@ -180,6 +210,42 @@ describe Arrow::Avro do
   end
 
   describe "Schema evolution and resolution" do
+    it "resolves schemas like Avro Java" do
+      # Each line has the schema of the writer, that of the reader, the data, and what the
+      # GenericDatumReader of Avro 1.12.1 made of it, or null if it raised.
+      File.read_lines("#{__DIR__}/fixtures/java_resolution.jsonl").each do |line|
+        writer, reader, data, expected = JSON.parse(line).as_a
+        resolve = -> do
+          io = IO::Memory.new(data.as_s.hexbytes)
+          value = Arrow::Avro::BinaryDecoder.read_resolved(io, Arrow::Avro::Schema.parse(writer.to_json), Arrow::Avro::Schema.parse(reader.to_json))
+          String.build { |text| describe_value(text, value) }
+        end
+        if text = expected.as_s?
+          resolve.call.should eq(text)
+        else
+          expect_raises(Arrow::Avro::Error) { resolve.call }
+        end
+      end
+    end
+
+    it "refuses logical types that count in another unit" do
+      micros = Arrow::Avro::Schema.timestamp_micros
+      decimal = ->(precision : Int32, scale : Int32) { Arrow::Avro::Schema.bytes("decimal", precision, scale) }
+      long = Arrow::Avro::BinaryEncoder.encode(micros, 1_000_i64)
+      expect_raises(Arrow::Avro::ResolutionError, "timestamp-micros to timestamp-millis") do
+        Arrow::Avro::BinaryDecoder.decode(micros, long, Arrow::Avro::Schema.timestamp_millis)
+      end
+      expect_raises(Arrow::Avro::ResolutionError, "date to timestamp-micros") do
+        Arrow::Avro::BinaryDecoder.decode(Arrow::Avro::Schema.date, long, Arrow::Avro::Schema.union([Arrow::Avro::Schema.null, micros]))
+      end
+      expect_raises(Arrow::Avro::ResolutionError, "scale of 2 to a scale of 4") do
+        Arrow::Avro::BinaryDecoder.decode(decimal.call(10, 2), Bytes[2, 1], decimal.call(10, 4))
+      end
+      Arrow::Avro::BinaryDecoder.decode(decimal.call(10, 2), Bytes[2, 1], decimal.call(12, 2)).should eq(Bytes[1])
+      Arrow::Avro::BinaryDecoder.decode(micros, long, Arrow::Avro::Schema.local_timestamp_micros).should eq(1_000_i64)
+      Arrow::Avro::BinaryDecoder.decode(micros, long, Arrow::Avro::Schema.long).should eq(1_000_i64)
+    end
+
     it "resolves defaults, skipped extra fields, aliases, promotions, unions, and enums" do
       writer_schema = AV::Schema.parse(<<-JSON)
       {

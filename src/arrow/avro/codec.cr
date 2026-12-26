@@ -1,4 +1,6 @@
+require "arrow-array"
 require "./schema"
+require "./utf8"
 
 module Arrow
   module Avro
@@ -96,52 +98,90 @@ module Arrow
 
       # Encodes an unscaled `Int128` as big-endian two's-complement bytes per Avro decimal spec.
       def encode_decimal(unscaled : Int128, fixed_size : Int32? = nil) : Bytes
-        u = unscaled.to_u128!
-        raw = uninitialized StaticArray(UInt8, 16)
-        16.times do |i|
-          raw[15 - i] = ((u >> (i * 8)) & 0xFF_u128).to_u8
-        end
+        size = fixed_size || decimal_size(unscaled)
+        bytes = Bytes.new(size)
+        write_decimal(unscaled, bytes.to_unsafe, size)
+        bytes
+      end
 
-        if fsz = fixed_size
-          raise CodecError.new("Decimal fixed_size must be in 1..16, got #{fsz}") if fsz <= 0 || fsz > 16
-          out = Bytes.new(fsz)
-          start = 16 - fsz
-          fill = unscaled < 0 ? 0xFF_u8 : 0x00_u8
-          start.times do |i|
-            if raw[i] != fill
-              raise CodecError.new("Decimal value #{unscaled} does not fit in #{fsz} bytes")
-            end
-          end
-          if (unscaled >= 0 && (raw[start] & 0x80_u8) != 0_u8) || (unscaled < 0 && (raw[start] & 0x80_u8) == 0_u8)
-            raise CodecError.new("Decimal value #{unscaled} sign overflows #{fsz} bytes")
-          end
-          fsz.times { |i| out[i] = raw[start + i] }
-          out
-        else
-          # Minimal big-endian two's complement representation
-          idx = 0
-          if unscaled >= 0
-            while idx < 15 && raw[idx] == 0x00_u8 && (raw[idx + 1] & 0x80_u8) == 0_u8
-              idx += 1
-            end
-          else
-            while idx < 15 && raw[idx] == 0xFF_u8 && (raw[idx + 1] & 0x80_u8) != 0_u8
-              idx += 1
-            end
-          end
-          len = 16 - idx
-          out = Bytes.new(len)
-          len.times { |i| out[i] = raw[idx + i] }
-          out
+      # Returns the number of bytes of the shortest encoding of `unscaled`.
+      def decimal_size(unscaled : Arrow::Int256) : Int32
+        high = decimal_size(unscaled.hi)
+        return high + 16 unless high == 1 && (unscaled.hi == 0 || unscaled.hi == -1)
+        low = unscaled.lo.to_i128!
+        (low < 0) == unscaled.negative? ? decimal_size(low) : 17
+      end
+
+      # :ditto:
+      def decimal_size(unscaled : Int128) : Int32
+        magnitude = unscaled < 0 ? ~unscaled : unscaled
+        (128 - magnitude.leading_zeros_count.to_i32) // 8 + 1
+      end
+
+      # Writes `unscaled` as `size` big-endian two's-complement bytes at `dst`.
+      #
+      # Raises `CodecError` if it does not fit.
+      def write_decimal(unscaled : Int128, dst : Pointer(UInt8), size : Int32) : Nil
+        if size < decimal_size(unscaled)
+          raise CodecError.new("Decimal value #{unscaled} does not fit in #{size} bytes")
         end
+        rest = unscaled
+        i = size - 1
+        while i >= 0
+          dst[i] = rest.to_u8!
+          rest >>= 8
+          i -= 1
+        end
+      end
+
+      # :ditto:
+      def write_decimal(unscaled : Arrow::Int256, dst : Pointer(UInt8), size : Int32) : Nil
+        if size < decimal_size(unscaled)
+          raise CodecError.new("Decimal value #{unscaled} does not fit in #{size} bytes")
+        end
+        bytes = unscaled.to_big_endian
+        fill = unscaled.negative? ? 0xFF_u8 : 0_u8
+        size.times do |i|
+          at = i + 32 - size
+          dst[i] = at < 0 ? fill : bytes[at]
+        end
+      end
+
+      # Decodes big-endian two's-complement bytes into an unscaled `Int256`.
+      #
+      # Raises `CodecError` if they do not fit.
+      def decode_decimal256(ptr : Pointer(UInt8), len : Int32) : Arrow::Int256
+        negative = len > 0 && ptr[0] >= 0x80_u8
+        excess = len - 32
+        if excess > 0
+          fill = negative ? 0xFF_u8 : 0_u8
+          unless (0...excess).all? { |i| ptr[i] == fill } && (ptr[excess] >= 0x80_u8) == negative
+            raise CodecError.new("Decimal of #{len} bytes does not fit in Int256")
+          end
+          ptr += excess
+          len = 32
+        end
+        high_size = Math.max(len - 16, 0)
+        low = decode_decimal(ptr + high_size, len - high_size)
+        high = high_size > 0 ? decode_decimal(ptr, high_size) : low >> 127
+        Arrow::Int256.new(high, low.to_u128!)
       end
 
       # Decodes big-endian two's-complement bytes into an unscaled `Int128`.
       @[AlwaysInline]
       def decode_decimal(ptr : Pointer(UInt8), len : Int32) : Int128
         return 0_i128 if len == 0
-        raise CodecError.new("Decimal byte length #{len} exceeds 16 bytes for Int128") if len > 16
         neg = (ptr[0] & 0x80_u8) != 0_u8
+        if len > 16
+          # Longer encodings are fine as long as the excess is sign extension.
+          fill = neg ? 0xFF_u8 : 0x00_u8
+          excess = len - 16
+          unless (0...excess).all? { |i| ptr[i] == fill } && ((ptr[excess] & 0x80_u8) != 0_u8) == neg
+            raise CodecError.new("Decimal of #{len} bytes does not fit in Int128")
+          end
+          ptr += excess
+          len = 16
+        end
         acc : UInt128 = neg ? UInt128::MAX : 0_u128
         i = 0
         while i < len
@@ -238,6 +278,7 @@ module Arrow
       @[AlwaysInline]
       def write_string(io : IO, value : ::String) : Nil
         slice = value.to_slice
+        raise CodecError.new("Avro string is not valid UTF-8") unless UTF8.valid?(slice.to_unsafe, slice.size)
         write_zigzag_long(io, slice.size.to_i64)
         io.write(slice) unless slice.empty?
       end
@@ -268,8 +309,10 @@ module Arrow
         when .int?
           case value
           when Int32 then write_zigzag_int(io, value)
-          when Int64 then write_zigzag_int(io, value.to_i32)
-          else            raise CodecError.new("Expected Int32 for Avro int, got #{value.class}")
+          when Int64
+            raise CodecError.new("Value #{value} does not fit in an Avro int") unless Int32::MIN <= value <= Int32::MAX
+            write_zigzag_int(io, value.to_i32)
+          else raise CodecError.new("Expected Int32 for Avro int, got #{value.class}")
           end
         when .long?
           case value
@@ -280,7 +323,7 @@ module Arrow
         when .float?
           case value
           when Float32 then write_float(io, value)
-          when Float64 then write_float(io, value.to_f32)
+          when Float64 then write_float(io, value.to_f32!)
           when Int32   then write_float(io, value.to_f32)
           when Int64   then write_float(io, value.to_f32)
           else              raise CodecError.new("Expected Float32 for Avro float, got #{value.class}")
@@ -302,8 +345,10 @@ module Arrow
         when .string?
           case value
           when ::String then write_string(io, value)
-          when Bytes    then write_bytes(io, value)
-          else               raise CodecError.new("Expected String for Avro string, got #{value.class}")
+          when Bytes
+            raise CodecError.new("Avro string is not valid UTF-8") unless UTF8.valid?(value.to_unsafe, value.size)
+            write_bytes(io, value)
+          else raise CodecError.new("Expected String for Avro string, got #{value.class}")
           end
         when .fixed?
           bytes = case value
@@ -399,10 +444,60 @@ module Arrow
       end
 
       private def match_union_branch(union_schema : Schema, value : Value) : Int32
-        union_schema.branches.each_with_index do |branch, idx|
-          return idx if matches_branch?(branch, value)
+        branches = union_schema.branches
+        matching = branches.each_index.select { |idx| matches_branch?(branches[idx], value) }.to_a
+        # Containers of several kinds or names are told apart by what they contain.
+        if matching.size > 1
+          fitting = matching.select { |idx| fits?(branches[idx], value) }
+          matching = fitting unless fitting.empty?
         end
-        raise CodecError.new("Value of type #{value.class} does not match any branch of union #{union_schema.to_json}")
+        best = matching.min_by? { |idx| misfit(branches[idx], value) }
+        best ||= branches.index { |branch| accepts?(branch.kind, value) }
+        best || raise CodecError.new("Value of type #{value.class} does not match any branch of union #{union_schema.to_json}")
+      end
+
+      # Ranks the types that fit a value: a record with the same fields is better than a
+      # map, and that better than a record without some of the values.
+      private def misfit(branch : Schema, value : Value) : Int32
+        return 0 unless value.is_a?(Hash(::String, Value))
+        return 1 if branch.kind.map?
+        known = branch.fields.count { |field| value.has_key?(field.name) }
+        value.size == known == branch.fields.size ? 0 : 2 + value.size - known
+      end
+
+      # Returns `true` if `value` and all it contains can be written as `schema`.
+      private def fits?(schema : Schema, value : Value) : Bool
+        if schema.kind.union?
+          if value.is_a?(UnionValue)
+            branch = value.branch_index
+            return 0 <= branch < schema.branches.size && fits?(schema.branches[branch], value.value)
+          end
+          return schema.branches.any? { |member| fits?(member, value) }
+        end
+        return accepts?(schema.kind, value) unless matches_branch?(schema, value)
+        case value
+        when ::Array(Value)
+          items = schema.items.not_nil!
+          value.all? { |item| fits?(items, item) }
+        when Hash(::String, Value)
+          if values = schema.values
+            value.each_value.all? { |item| fits?(values, item) }
+          else
+            schema.fields.all? { |field| !value.has_key?(field.name) || fits?(field.schema, value[field.name]) }
+          end
+        else
+          true
+        end
+      end
+
+      # Returns `true` if `#write` converts `value` to `kind` without loss of range.
+      private def accepts?(kind : TypeKind, value : Value) : Bool
+        case value
+        when Int32   then kind.long? || kind.float? || kind.double?
+        when Int64   then kind.float? || kind.double?
+        when Float32 then kind.double?
+        else              false
+        end
       end
 
       private def matches_branch?(branch : Schema, value : Value) : Bool
@@ -440,12 +535,45 @@ module Arrow
     module DefaultValue
       extend self
 
-      # Materializes a JSON `default` value `json_val` according to `schema`.
+      # Counts the values of a default, which a small schema can expand without bound.
+      private class Budget
+        @left = BinaryDecoder::MAX_ZERO_WIDTH_ITEMS
+
+        def spend(depth : Int32) : Nil
+          if depth > BinaryDecoder::MAX_DEPTH
+            raise DefaultTooLarge.new("Avro default value is nested deeper than #{BinaryDecoder::MAX_DEPTH} levels")
+          end
+          @left -= 1
+          raise DefaultTooLarge.new("Avro default value has more than #{BinaryDecoder::MAX_ZERO_WIDTH_ITEMS} parts") if @left < 0
+        end
+      end
+
+      private class DefaultTooLarge < ResolutionError
+      end
+
+      # The default of a union belongs to its first branch, or since Avro 1.12 to the
+      # first one it matches.
+      private def materialize_union(schema : Schema, json_val : JSON::Any?, depth : Int32, budget : Budget) : Value
+        first_error : ResolutionError? = nil
+        schema.branches.each do |branch|
+          return materialize(branch, json_val, depth, budget)
+        rescue ex : DefaultTooLarge
+          raise ex
+        rescue ex : ResolutionError
+          first_error ||= ex
+        end
+        raise first_error || ResolutionError.new("Union default has no branch")
+      end
+
+      # Converts the JSON default `json_val` to a value of `schema`.
       #
-      # For union schemas, `json_val` is materialized against the first branch per
-      # the Avro 1.11 specification. Raises `ResolutionError` if `json_val` is not
-      # valid for `schema`.
+      # Raises `ResolutionError` if it is not one.
       def materialize(schema : Schema, json_val : JSON::Any?) : Value
+        materialize(schema, json_val, 0, Budget.new)
+      end
+
+      private def materialize(schema : Schema, json_val : JSON::Any?, depth : Int32, budget : Budget) : Value
+        budget.spend(depth)
         case schema.kind
         when .null?
           raise ResolutionError.new("Null default must be null") unless json_val.nil? || json_val.raw.nil?
@@ -455,9 +583,9 @@ module Arrow
           raise ResolutionError.new("Invalid boolean default: #{json_val.inspect}") if v.nil?
           v
         when .int?
-          v = json_val.try(&.as_i?)
-          raise ResolutionError.new("Invalid int default: #{json_val.inspect}") if v.nil?
-          v
+          v = json_val.try(&.as_i64?)
+          raise ResolutionError.new("Invalid int default: #{json_val.inspect}") if v.nil? || !(Int32::MIN <= v <= Int32::MAX)
+          v.to_i32
         when .long?
           v = json_val.try(&.as_i64?)
           raise ResolutionError.new("Invalid long default: #{json_val.inspect}") if v.nil?
@@ -465,7 +593,7 @@ module Arrow
         when .float?
           v = json_val.try(&.as_f?) || json_val.try(&.as_i64?).try(&.to_f64)
           raise ResolutionError.new("Invalid float default: #{json_val.inspect}") if v.nil?
-          v.to_f32
+          v.to_f32!
         when .double?
           v = json_val.try(&.as_f?) || json_val.try(&.as_i64?).try(&.to_f64)
           raise ResolutionError.new("Invalid double default: #{json_val.inspect}") if v.nil?
@@ -497,27 +625,27 @@ module Arrow
           raise ResolutionError.new("Invalid array default: #{json_val.inspect}") if arr.nil?
           item_s = schema.items.not_nil!
           out = ::Array(Value).new(arr.size)
-          arr.each { |el| out << materialize(item_s, el) }
+          arr.each { |el| out << materialize(item_s, el, depth + 1, budget) }
           out
         when .map?
           h = json_val.try(&.as_h?)
           raise ResolutionError.new("Invalid map default: #{json_val.inspect}") if h.nil?
           val_s = schema.values.not_nil!
           out = Hash(::String, Value).new(initial_capacity: h.size)
-          h.each { |k, v| out[k] = materialize(val_s, v) }
+          h.each { |k, v| out[k] = materialize(val_s, v, depth + 1, budget) }
           out
         when .union?
           # Per Avro spec, default value for a union corresponds to its FIRST branch.
-          materialize(schema.branches[0], json_val)
+          materialize_union(schema, json_val, depth + 1, budget)
         when .record?
           h = json_val.try(&.as_h?)
           raise ResolutionError.new("Invalid record default: #{json_val.inspect}") if h.nil?
           out = Hash(::String, Value).new(initial_capacity: schema.fields.size)
           schema.fields.each do |f|
             if h.has_key?(f.name)
-              out[f.name] = materialize(f.schema, h[f.name])
+              out[f.name] = materialize(f.schema, h[f.name], depth + 1, budget)
             elsif f.has_default?
-              out[f.name] = materialize(f.schema, f.default)
+              out[f.name] = materialize(f.schema, f.default, depth + 1, budget)
             else
               raise ResolutionError.new("Record default missing field #{f.name.inspect}")
             end
@@ -543,6 +671,16 @@ module Arrow
     module BinaryDecoder
       extend self
 
+      # Maximum nesting of records, arrays, maps, and unions accepted while decoding.
+      MAX_DEPTH = 2_000
+
+      # Maximum number of values that occupy no bytes (such as `null`) accepted
+      # in a single array block or OCF block, since the input size cannot bound them.
+      MAX_ZERO_WIDTH_ITEMS = 1_048_576_i64
+
+      # Largest length prefix trusted with an up-front allocation on streaming IO.
+      private TRUSTED_LENGTH = 1_048_576
+
       # Reads an unsigned 64-bit base-128 varint from `io`.
       #
       # Raises `CodecError` on EOF or varint overflow.
@@ -553,9 +691,9 @@ module Arrow
         loop do
           b = io.read_byte || raise CodecError.new("Unexpected EOF reading Avro varint")
           result |= ((b & 0x7F_u8).to_u64 << shift)
+          raise CodecError.new("Avro varint overflow") if shift == 63 && b > 1_u8
           return result if (b & 0x80_u8) == 0_u8
           shift += 7
-          raise CodecError.new("Avro varint overflow") if shift >= 64
         end
       end
 
@@ -564,9 +702,15 @@ module Arrow
       # Raises `CodecError` on EOF or if the value exceeds 32-bit range.
       @[AlwaysInline]
       def read_zigzag_int(io : IO) : Int32
-        u = read_uvarint64(io)
-        raise CodecError.new("Avro zigzag int out of 32-bit range") if u > UInt32::MAX.to_u64
-        u32 = u.to_u32
+        u32 = 0_u32
+        shift = 0
+        loop do
+          b = io.read_byte || raise CodecError.new("Unexpected EOF reading Avro varint")
+          raise CodecError.new("Avro int out of 32-bit range") if shift == 28 && b > 0x0F_u8
+          u32 |= (b & 0x7F_u8).to_u32 << shift
+          break if b < 0x80_u8
+          shift += 7
+        end
         ((u32 >> 1).to_i32!) ^ -((u32 & 1_u32).to_i32!)
       end
 
@@ -581,7 +725,8 @@ module Arrow
       @[AlwaysInline]
       def read_boolean(io : IO) : Bool
         b = io.read_byte || raise CodecError.new("Unexpected EOF reading Avro boolean")
-        b != 0_u8
+        raise CodecError.new("Invalid Avro boolean 0x#{b.to_s(16)}") if b > 1_u8
+        b == 1_u8
       end
 
       # Reads a 32-bit IEEE 754 little-endian `float` from `io`.
@@ -604,12 +749,30 @@ module Arrow
       def read_bytes(io : IO) : Bytes
         len = read_zigzag_long(io)
         raise CodecError.new("Negative Avro bytes length: #{len}") if len < 0
+        read_exact(io, len, "bytes")
+      end
+
+      # :nodoc:
+      #
+      # Reads exactly `len` bytes. The buffer only grows as data arrives, so a
+      # corrupt length cannot trigger an allocation larger than the input.
+      def read_exact(io : IO, len : Int64, what : ::String) : Bytes
         return Bytes.empty if len == 0
-        buf = Bytes.new(len.to_i32)
-        io.read_fully(buf)
-        buf
+        raise CodecError.new("Avro #{what} length #{len} exceeds #{Int32::MAX}") if len > Int32::MAX
+        if io.is_a?(IO::Memory) ? len > io.bytesize - io.pos : false
+          raise CodecError.new("Unexpected EOF reading Avro #{what}")
+        end
+        if io.is_a?(IO::Memory) || len <= TRUSTED_LENGTH
+          buf = Bytes.new(len.to_i32)
+          io.read_fully(buf)
+          buf
+        else
+          grown = IO::Memory.new(TRUSTED_LENGTH)
+          raise CodecError.new("Unexpected EOF reading Avro #{what}") if IO.copy(io, grown, len) < len
+          grown.to_slice
+        end
       rescue IO::EOFError
-        raise CodecError.new("Unexpected EOF reading Avro bytes")
+        raise CodecError.new("Unexpected EOF reading Avro #{what}")
       end
 
       # Reads a length-prefixed UTF-8 Avro `string` value from `io`.
@@ -617,22 +780,66 @@ module Arrow
         len = read_zigzag_long(io)
         raise CodecError.new("Negative Avro string length: #{len}") if len < 0
         return "" if len == 0
-        ::String.new(len.to_i32) do |ptr|
-          io.read_fully(Bytes.new(ptr, len.to_i32))
-          {len.to_i32, 0}
-        end
+        string = if len > TRUSTED_LENGTH || (io.is_a?(IO::Memory) && len > io.bytesize - io.pos)
+                   ::String.new(read_exact(io, len, "string"))
+                 else
+                   ::String.new(len.to_i32) do |ptr|
+                     io.read_fully(Bytes.new(ptr, len.to_i32))
+                     {len.to_i32, 0}
+                   end
+                 end
+        raise CodecError.new("Invalid UTF-8 in Avro string") unless UTF8.valid?(string.to_unsafe, string.bytesize)
+        string
       rescue IO::EOFError
         raise CodecError.new("Unexpected EOF reading Avro string")
       end
 
       # Reads exactly `size` raw bytes for an Avro `fixed` schema from `io`.
       def read_fixed(io : IO, size : Int32) : Bytes
-        return Bytes.empty if size == 0
-        buf = Bytes.new(size)
-        io.read_fully(buf)
-        buf
-      rescue IO::EOFError
-        raise CodecError.new("Unexpected EOF reading Avro fixed(#{size})")
+        read_exact(io, size.to_i64, "fixed(#{size})")
+      end
+
+      private def read_enum_index(io : IO, schema : Schema) : Int32
+        index = read_zigzag_int(io)
+        raise CodecError.new("Enum index #{index} out of bounds for #{schema.fullname}") unless 0 <= index < schema.symbols.size
+        index
+      end
+
+      private def read_union_index(io : IO, union : Schema) : Int32
+        idx = read_zigzag_long(io)
+        raise CodecError.new("Union branch index #{idx} out of bounds") if idx < 0 || idx >= union.branches.size
+        idx.to_i32
+      end
+
+      # Reads an array or map block header. Returns `{item_count, byte_size}`,
+      # where `byte_size` is `nil` unless the block declares it.
+      private def read_block_header(io : IO, items : Schema? = nil) : {Int64, Int64?}
+        count = read_zigzag_long(io)
+        byte_size : Int64? = nil
+        if count < 0
+          raise CodecError.new("Invalid Avro block count: #{count}") if count == Int64::MIN
+          count = -count
+          size = read_zigzag_long(io)
+          if size < 0 || (io.is_a?(IO::Memory) && size > io.bytesize - io.pos)
+            raise CodecError.new("Invalid Avro block byte size: #{size}")
+          end
+          byte_size = size
+        end
+        check_zero_width_count(count, items) if items
+        {count, byte_size}
+      end
+
+      # :nodoc:
+      def check_zero_width_count(count : Int64, schema : Schema) : Nil
+        if count > MAX_ZERO_WIDTH_ITEMS && schema.zero_width?
+          raise CodecError.new("Avro block of #{count} empty values exceeds #{MAX_ZERO_WIDTH_ITEMS}")
+        end
+      end
+
+      # Returns `true` if values of `schema` are encoded in zero bytes.
+      @[AlwaysInline]
+      private def check_depth(depth : Int32) : Nil
+        raise CodecError.new("Avro value is nested deeper than #{MAX_DEPTH} levels") if depth > MAX_DEPTH
       end
 
       # Decodes a single Avro `Value` from `data` written with `schema`.
@@ -649,9 +856,25 @@ module Arrow
       end
 
       # Reads and decodes a single Avro `Value` conforming to `schema` from `io`.
-      def read(io : IO, schema : Schema) : Value
+      #
+      # Raises `CodecError` if the value is nested deeper than `MAX_DEPTH`.
+      def read(io : IO, schema : Schema, depth : Int32 = 0) : Value
+        empty_values = MAX_ZERO_WIDTH_ITEMS
+        read_value(io, schema, depth, pointerof(empty_values))
+      end
+
+      private def count_empty(empty_values : Pointer(Int64)) : Nil
+        empty_values.value -= 1
+        raise CodecError.new("Avro data has more than #{MAX_ZERO_WIDTH_ITEMS} values without bytes") if empty_values.value < 0
+      end
+
+      # :nodoc:
+      # `empty_values` counts down the values without bytes that may still follow, as
+      # the size of the input does not limit their number.
+      def read_value(io : IO, schema : Schema, depth : Int32, empty_values : Pointer(Int64)) : Value
+        check_depth(depth)
         case schema.kind
-        when .null?    then nil
+        when .null?    then count_empty(empty_values)
         when .boolean? then read_boolean(io)
         when .int?     then read_zigzag_int(io)
         when .long?    then read_zigzag_long(io)
@@ -659,23 +882,19 @@ module Arrow
         when .double?  then read_double(io)
         when .bytes?   then read_bytes(io)
         when .string?  then read_string(io)
-        when .fixed?   then read_fixed(io, schema.fixed_size)
+        when .fixed?
+          count_empty(empty_values) if schema.fixed_size == 0
+          read_fixed(io, schema.fixed_size)
         when .enum?
-          idx = read_zigzag_int(io)
-          raise CodecError.new("Enum index #{idx} out of bounds for #{schema.fullname}") if idx < 0 || idx >= schema.symbols.size
-          schema.symbols[idx]
+          schema.symbols[read_enum_index(io, schema)]
         when .array?
           items_schema = schema.items.not_nil!
           out = ::Array(Value).new
           loop do
-            count = read_zigzag_long(io)
+            count, _ = read_block_header(io, items_schema)
             break if count == 0_i64
-            if count < 0_i64
-              count = -count
-              _byte_size = read_zigzag_long(io)
-            end
             count.times do
-              out << read(io, items_schema)
+              out << read_value(io, items_schema, depth + 1, empty_values)
             end
           end
           out
@@ -683,26 +902,22 @@ module Arrow
           values_schema = schema.values.not_nil!
           out = Hash(::String, Value).new
           loop do
-            count = read_zigzag_long(io)
+            count, _ = read_block_header(io)
             break if count == 0_i64
-            if count < 0_i64
-              count = -count
-              _byte_size = read_zigzag_long(io)
-            end
             count.times do
               k = read_string(io)
-              out[k] = read(io, values_schema)
+              out[k] = read_value(io, values_schema, depth + 1, empty_values)
             end
           end
           out
         when .union?
-          idx = read_zigzag_long(io).to_i32
-          raise CodecError.new("Union branch index #{idx} out of bounds") if idx < 0 || idx >= schema.branches.size
-          read(io, schema.branches[idx])
+          branch = schema.branches[read_union_index(io, schema)]
+          branch.kind.null? ? nil : read_value(io, branch, depth + 1, empty_values)
         when .record?
+          count_empty(empty_values) if schema.fields.empty?
           out = Hash(::String, Value).new(initial_capacity: schema.fields.size)
           schema.fields.each do |f|
-            out[f.name] = read(io, f.schema)
+            out[f.name] = read_value(io, f.schema, depth + 1, empty_values)
           end
           out
         else
@@ -711,15 +926,19 @@ module Arrow
       end
 
       # Skips a single Avro-encoded value in `io` without allocating intermediate objects.
-      def skip(io : IO, schema : Schema) : Nil
+      def skip(io : IO, schema : Schema, depth : Int32 = 0) : Nil
+        check_depth(depth)
         case schema.kind
         when .null?
           nil
         when .boolean?
           skip_bytes(io, 1_i64)
-        when .int?, .long?, .enum?
+        when .int?
+          read_zigzag_int(io)
+        when .enum?
+          read_enum_index(io, schema)
+        when .long?
           read_uvarint64(io)
-          nil
         when .float?
           skip_bytes(io, 4_i64)
         when .double?
@@ -733,40 +952,34 @@ module Arrow
         when .array?
           items_schema = schema.items.not_nil!
           loop do
-            count = read_zigzag_long(io)
+            count, byte_size = read_block_header(io, items_schema)
             break if count == 0_i64
-            if count < 0_i64
-              byte_size = read_zigzag_long(io)
-              raise CodecError.new("Negative Avro array block byte size: #{byte_size}") if byte_size < 0
+            if byte_size
               skip_bytes(io, byte_size)
-            else
-              count.times { skip(io, items_schema) }
+            elsif !items_schema.zero_width?
+              count.times { skip(io, items_schema, depth + 1) }
             end
           end
         when .map?
           values_schema = schema.values.not_nil!
           loop do
-            count = read_zigzag_long(io)
+            count, byte_size = read_block_header(io)
             break if count == 0_i64
-            if count < 0_i64
-              byte_size = read_zigzag_long(io)
-              raise CodecError.new("Negative Avro map block byte size: #{byte_size}") if byte_size < 0
+            if byte_size
               skip_bytes(io, byte_size)
             else
               count.times do
                 klen = read_zigzag_long(io)
                 raise CodecError.new("Negative map key length: #{klen}") if klen < 0
                 skip_bytes(io, klen)
-                skip(io, values_schema)
+                skip(io, values_schema, depth + 1)
               end
             end
           end
         when .union?
-          idx = read_zigzag_long(io).to_i32
-          raise CodecError.new("Union index #{idx} out of bounds while skipping") if idx < 0 || idx >= schema.branches.size
-          skip(io, schema.branches[idx])
+          skip(io, schema.branches[read_union_index(io, schema)], depth + 1)
         when .record?
-          schema.fields.each { |f| skip(io, f.schema) }
+          schema.fields.each { |f| skip(io, f.schema, depth + 1) }
         end
       end
 
@@ -774,9 +987,8 @@ module Arrow
       private def skip_bytes(io : IO, count : Int64) : Nil
         return if count == 0_i64
         if io.is_a?(IO::Memory)
-          target = io.pos + count
-          raise CodecError.new("Unexpected EOF skipping #{count} bytes") if target > io.bytesize
-          io.pos = target.to_i32
+          raise CodecError.new("Unexpected EOF skipping #{count} bytes") if count > io.bytesize - io.pos
+          io.pos += count.to_i32
         else
           io.skip(count)
         end
@@ -793,41 +1005,46 @@ module Arrow
       # field aliases, skipping removed fields, materializing defaults for newly
       # added fields, enum default symbols, and union branch matching.
       # Raises `ResolutionError` if `writer` and `reader` are incompatible.
-      def read_resolved(io : IO, writer : Schema, reader : Schema) : Value
+      def read_resolved(io : IO, writer : Schema, reader : Schema, depth : Int32 = 0) : Value
+        empty_values = MAX_ZERO_WIDTH_ITEMS
+        resolve_value(io, writer, reader, depth, pointerof(empty_values))
+      end
+
+      private def resolve_value(io : IO, writer : Schema, reader : Schema, depth : Int32, empty_values : Pointer(Int64)) : Value
+        check_depth(depth)
         # Fast path when identical
-        return read(io, writer) if writer.same?(reader)
+        return read_value(io, writer, depth, empty_values) if writer.same?(reader)
 
         # Union cases first per Avro 1.11 resolution rules
         if writer.kind.union?
-          w_idx = read_zigzag_long(io).to_i32
-          raise CodecError.new("Writer union index #{w_idx} out of bounds") if w_idx < 0 || w_idx >= writer.branches.size
-          w_branch = writer.branches[w_idx]
-          return read_resolved(io, w_branch, reader)
+          w_branch = writer.branches[read_union_index(io, writer)]
+          return nil if w_branch.kind.null? && (reader.kind.null? || reader.null_branch_index)
+          return resolve_value(io, w_branch, reader, depth + 1, empty_values)
         end
 
         if reader.kind.union?
           r_branch = find_compatible_branch(writer, reader) ||
                      raise ResolutionError.new("Writer schema #{writer.kind} cannot resolve into reader union #{reader.to_json}")
-          return read_resolved(io, writer, r_branch)
+          return resolve_value(io, writer, r_branch, depth + 1, empty_values)
         end
+
+        check_units(writer, reader)
 
         # Exact kind match
         if writer.kind == reader.kind
           case writer.kind
           when .null?, .boolean?, .int?, .long?, .float?, .double?, .bytes?, .string?
-            return read(io, writer)
+            return read_value(io, writer, depth, empty_values)
           when .fixed?
             unless reader.matches_named?(writer) && writer.fixed_size == reader.fixed_size
               raise ResolutionError.new("Incompatible fixed schemas: writer #{writer.fullname}(#{writer.fixed_size}) vs reader #{reader.fullname}(#{reader.fixed_size})")
             end
-            return read_fixed(io, writer.fixed_size)
+            return read_value(io, writer, depth, empty_values)
           when .enum?
             unless reader.matches_named?(writer)
               raise ResolutionError.new("Incompatible enum names: writer #{writer.fullname} vs reader #{reader.fullname}")
             end
-            w_idx = read_zigzag_int(io)
-            raise CodecError.new("Writer enum index #{w_idx} out of bounds") if w_idx < 0 || w_idx >= writer.symbols.size
-            sym = writer.symbols[w_idx]
+            sym = writer.symbols[read_enum_index(io, writer)]
             if reader.symbols.includes?(sym)
               return sym
             elsif def_sym = reader.default_symbol
@@ -840,13 +1057,9 @@ module Arrow
             r_items = reader.items.not_nil!
             result = ::Array(Value).new
             loop do
-              count = read_zigzag_long(io)
+              count, _ = read_block_header(io, w_items)
               break if count == 0_i64
-              if count < 0_i64
-                count = -count
-                _byte_size = read_zigzag_long(io)
-              end
-              count.times { result << read_resolved(io, w_items, r_items) }
+              count.times { result << resolve_value(io, w_items, r_items, depth + 1, empty_values) }
             end
             return result
           when .map?
@@ -854,15 +1067,11 @@ module Arrow
             r_vals = reader.values.not_nil!
             result = Hash(::String, Value).new
             loop do
-              count = read_zigzag_long(io)
+              count, _ = read_block_header(io)
               break if count == 0_i64
-              if count < 0_i64
-                count = -count
-                _byte_size = read_zigzag_long(io)
-              end
               count.times do
                 k = read_string(io)
-                result[k] = read_resolved(io, w_vals, r_vals)
+                result[k] = resolve_value(io, w_vals, r_vals, depth + 1, empty_values)
               end
             end
             return result
@@ -870,7 +1079,7 @@ module Arrow
             unless reader.matches_named?(writer)
               raise ResolutionError.new("Incompatible record names: writer #{writer.fullname} vs reader #{reader.fullname}")
             end
-            return read_resolved_record(io, writer, reader)
+            return read_resolved_record(io, writer, reader, depth, empty_values)
           end
         end
 
@@ -897,17 +1106,47 @@ module Arrow
         end
       end
 
-      private def read_resolved_record(io : IO, writer : Schema, reader : Schema) : Hash(::String, Value)
+      # What one stands for in values of these logical types.
+      private UNITS = {
+        "date"                   => "days",
+        "time-millis"            => "milliseconds",
+        "time-micros"            => "microseconds",
+        "timestamp-millis"       => "milliseconds",
+        "timestamp-micros"       => "microseconds",
+        "timestamp-nanos"        => "nanoseconds",
+        "local-timestamp-millis" => "milliseconds",
+        "local-timestamp-micros" => "microseconds",
+        "local-timestamp-nanos"  => "nanoseconds",
+        "arrow.time-nanos"       => "nanoseconds",
+        "arrow.duration-seconds" => "seconds",
+        "arrow.duration-millis"  => "milliseconds",
+        "arrow.duration-micros"  => "microseconds",
+        "arrow.duration-nanos"   => "nanoseconds",
+      }
+
+      # Resolution does not convert between logical types, so numbers in another unit or
+      # with another scale would silently be wrong.
+      private def check_units(writer : Schema, reader : Schema) : Nil
+        return unless (written = writer.logical_type) && (read = reader.logical_type)
+        if written == "decimal" && read == "decimal"
+          from, to = writer.scale || 0, reader.scale || 0
+          raise ResolutionError.new("Cannot resolve Avro decimals with a scale of #{from} to a scale of #{to}") unless from == to
+        elsif written != read && (from = UNITS[written]?) && (to = UNITS[read]?) && from != to
+          raise ResolutionError.new("Cannot resolve Avro #{written} to #{read}")
+        end
+      end
+
+      private def read_resolved_record(io : IO, writer : Schema, reader : Schema, depth : Int32, empty_values : Pointer(Int64)) : Hash(::String, Value)
         out = Hash(::String, Value).new(initial_capacity: reader.fields.size)
         seen_reader_fields = Set(::String).new
 
         writer.fields.each do |wf|
-          rf = reader.fields.find { |f| f.matches_name?(wf.name) }
+          rf = reader.fields.find { |f| f.name == wf.name } || find_by_alias(wf.name, writer, reader)
           if rf
-            out[rf.name] = read_resolved(io, wf.schema, rf.schema)
+            out[rf.name] = resolve_value(io, wf.schema, rf.schema, depth + 1, empty_values)
             seen_reader_fields << rf.name
           else
-            skip(io, wf.schema)
+            skip(io, wf.schema, depth + 1)
           end
         end
 
@@ -923,8 +1162,24 @@ module Arrow
         out
       end
 
+      # Returns the reader's field that had the name of a writer's field once. Fields that
+      # the writer has under their own name, or an earlier alias, are not among them.
+      private def find_by_alias(name : ::String, writer : Schema, reader : Schema) : Field?
+        reader.fields.find do |field|
+          field.aliases.includes?(name) && !written?(writer, field.name) &&
+            field.aliases.find { |old_name| written?(writer, old_name) } == name
+        end
+      end
+
+      private def written?(writer : Schema, name : ::String) : Bool
+        writer.fields.any? { |field| field.name == name }
+      end
+
       private def find_compatible_branch(writer : Schema, reader_union : Schema) : Schema?
-        # Prefer exact match first, then promotable match
+        # Prefer a match on the full name, then on the unqualified name, then a promotion
+        reader_union.branches.each do |rb|
+          return rb if rb.kind == writer.kind && rb.name && rb.fullname == writer.fullname && rb.fixed_size == writer.fixed_size
+        end
         reader_union.branches.each do |rb|
           if rb.kind == writer.kind
             case rb.kind

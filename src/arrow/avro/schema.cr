@@ -168,11 +168,15 @@ module Arrow
 
       # Returns `true` if `other` has the same name, schema, default, and aliases.
       def ==(other : Field) : Bool
+        same_as?(other, Set({UInt64, UInt64}).new)
+      end
+
+      protected def same_as?(other : Field, compared : Set({UInt64, UInt64})) : Bool
         @name == other.name &&
-          @schema == other.schema &&
           @has_default == other.has_default? &&
           @default == other.default &&
-          @aliases == other.aliases
+          @aliases == other.aliases &&
+          @schema.same_as?(other.schema, compared)
       end
     end
 
@@ -191,6 +195,9 @@ module Arrow
     # parsed == schema # => true
     # ```
     class Schema
+      # Deepest nesting of JSON arrays and objects in the text of a schema.
+      MAX_JSON_NESTING = 4_000
+
       # Discriminant identifying which Avro type this schema represents.
       getter kind : TypeKind
       # Short name for named types (`record`, `enum`, `fixed`), or `nil` for unnamed types.
@@ -305,6 +312,44 @@ module Arrow
         new(TypeKind::Long, logical_type: "timestamp-micros")
       end
 
+      # Creates a `long` schema with `logicalType: "timestamp-nanos"`.
+      def self.timestamp_nanos : Schema
+        new(TypeKind::Long, logical_type: "timestamp-nanos")
+      end
+
+      # Creates a `long` schema with `logicalType: "local-timestamp-millis"`, a
+      # timestamp without a timezone.
+      def self.local_timestamp_millis : Schema
+        new(TypeKind::Long, logical_type: "local-timestamp-millis")
+      end
+
+      # Creates a `long` schema with `logicalType: "local-timestamp-micros"`, a
+      # timestamp without a timezone.
+      def self.local_timestamp_micros : Schema
+        new(TypeKind::Long, logical_type: "local-timestamp-micros")
+      end
+
+      # Creates a `long` schema with `logicalType: "local-timestamp-nanos"`, a
+      # timestamp without a timezone.
+      def self.local_timestamp_nanos : Schema
+        new(TypeKind::Long, logical_type: "local-timestamp-nanos")
+      end
+
+      # Creates an `int` schema with `logicalType: "time-millis"`.
+      def self.time_millis : Schema
+        new(TypeKind::Int, logical_type: "time-millis")
+      end
+
+      # Creates a `long` schema with `logicalType: "time-micros"`.
+      def self.time_micros : Schema
+        new(TypeKind::Long, logical_type: "time-micros")
+      end
+
+      # Creates a 12-byte `fixed` schema with `logicalType: "duration"`.
+      def self.duration(name : ::String = "duration", namespace : ::String? = nil) : Schema
+        fixed(name, 12, namespace: namespace, logical_type: "duration")
+      end
+
       # Returns an Avro `uuid` logical type schema backed by `string`.
       def self.uuid : Schema
         new(TypeKind::String, logical_type: "uuid")
@@ -338,7 +383,7 @@ module Arrow
         precision : Int32? = nil,
         scale : Int32? = nil,
       ) : Schema
-        raise SchemaError.new("Fixed size must be > 0, got #{size}") if size <= 0
+        raise SchemaError.new("Fixed size must not be negative, got #{size}") if size < 0
         short, ns = split_name(name, namespace)
         new(TypeKind::Fixed, name: short, namespace: ns, aliases: aliases, fixed_size: size,
           logical_type: logical_type, precision: precision, scale: scale)
@@ -427,13 +472,13 @@ module Arrow
         end
       end
 
-      # Returns `true` if this named reader schema matches `writer` by `#fullname`
-      # or `#fullname_aliases`.
+      # Returns `true` if this named reader schema matches `writer` by unqualified
+      # name (as the Avro specification requires for resolution) or `#fullname_aliases`.
       def matches_named?(writer : Schema) : Bool
         wf = writer.fullname
         rf = self.fullname
         return false unless wf && rf
-        return true if wf == rf
+        return true if wf == rf || wf.split('.').last == rf.split('.').last
         fullname_aliases.includes?(wf)
       end
 
@@ -473,12 +518,21 @@ module Arrow
       # schema = Arrow::Avro::Schema.parse(%({"type":"record","name":"Ping","fields":[{"name":"seq","type":"int"}]}))
       # schema.fullname # => "Ping"
       # ```
-      def self.parse(json_str : ::String) : Schema
-        any = JSON.parse(json_str)
-        named = {} of ::String => Schema
-        from_json_any(any, nil, named)
+      #
+      # Types in `named` may be referred to by their full names. Those that are
+      # defined in `json_str` are added to it.
+      def self.parse(json_str : ::String, named : Hash(::String, Schema) = {} of ::String => Schema) : Schema
+        parser = JSON::Parser.new(json_str)
+        parser.max_nesting = MAX_JSON_NESTING
+        any = parser.parse
+        schema = from_json_any(any, nil, named)
+        schema.check_expansion
+        named.each_value(&.check_expansion)
+        schema
       rescue ex : JSON::ParseException
         raise SchemaError.new("Invalid Avro schema JSON: #{ex.message}")
+      rescue ex : OverflowError
+        raise SchemaError.new("Avro schema attribute out of 32-bit range")
       end
 
       # Constructs a `Schema` from an already-parsed `JSON::Any` value, using
@@ -495,7 +549,6 @@ module Arrow
           resolve_type_string(raw, enclosing_ns, named)
         when ::Array(JSON::Any)
           branches = raw.map { |b| from_json_any(b, enclosing_ns, named) }
-          raise SchemaError.new("Union schema cannot be empty") if branches.empty?
           branches.each do |b|
             raise SchemaError.new("Union cannot directly contain another union") if b.kind.union?
           end
@@ -548,15 +601,16 @@ module Arrow
       ) : Schema
         type_any = obj["type"]? || raise SchemaError.new("Schema object missing required \"type\" field")
         type_str = type_any.as_s?
-        unless type_str
-          # Nested schema object inside `"type"`
-          return from_json_any(type_any, enclosing_ns, named)
-        end
-
         logical_type = obj["logicalType"]?.try(&.as_s?)
         precision = obj["precision"]?.try(&.as_i?)
         scale = obj["scale"]?.try(&.as_i?)
         extra = extract_extra(obj, RESERVED_OBJ_KEYS)
+        unless type_str
+          inner = from_json_any(type_any, enclosing_ns, named)
+          return inner if logical_type.nil? && extra.nil? || inner.kind.union? || inner.name
+          scale ||= 0 if logical_type == "decimal"
+          return inner.with_attributes(logical_type, precision, scale, extra)
+        end
 
         case type_str
         when "null", "boolean", "int", "long", "float", "double", "bytes", "string"
@@ -578,7 +632,7 @@ module Arrow
           explicit_ns = obj["namespace"]?.try(&.as_s?)
           short, ns = resolve_named(raw_name, explicit_ns, enclosing_ns)
           size = obj["size"]?.try(&.as_i?) || raise SchemaError.new("Fixed schema #{raw_name} missing \"size\"")
-          raise SchemaError.new("Fixed schema #{raw_name} size must be > 0") if size <= 0
+          raise SchemaError.new("Fixed schema #{raw_name} size must not be negative") if size < 0
           aliases = parse_aliases(obj["aliases"]?)
           if logical_type == "decimal"
             scale ||= 0
@@ -587,6 +641,7 @@ module Arrow
             TypeKind::Fixed,
             name: short,
             namespace: ns,
+            doc: obj["doc"]?.try(&.as_s?),
             aliases: aliases,
             fixed_size: size,
             logical_type: logical_type,
@@ -614,6 +669,7 @@ module Arrow
             aliases: aliases,
             symbols: symbols,
             default_symbol: default_sym,
+            logical_type: logical_type,
             extra_props: extra,
           )
           register_named(s, named)
@@ -635,6 +691,7 @@ module Arrow
             doc: doc,
             aliases: aliases,
             fields: rec_fields,
+            logical_type: logical_type,
             extra_props: extra,
           )
           register_named(s, named)
@@ -730,138 +787,138 @@ module Arrow
 
       # --- JSON Serialization ---
 
-      # Serializes this schema to its Avro 1.11 JSON string representation.
-      def to_json : ::String
-        JSON.build do |json|
-          to_json(json)
+      # Most values one record may hold in nested records alone. Named types that are
+      # used repeatedly let a short schema describe exponentially many.
+      MAX_NESTED_VALUES = 100_000_i64
+
+      @value_count : Int64? = nil
+      @zero_width : Bool? = nil
+
+      # :nodoc:
+      # Number of values of a datum, without the content of unions, arrays, and maps.
+      protected def value_count : Int64
+        @value_count || begin
+          @value_count = 1_i64 # ends the recursion of a record that contains itself
+          @value_count = @fields.reduce(1_i64) { |sum, field| Math.min(sum + field.schema.value_count, MAX_NESTED_VALUES + 1) }
         end
       end
 
-      # Streams this schema's Avro 1.11 JSON representation into `json`, emitting
-      # compact named type references for any fullname already recorded in `seen`.
-      def to_json(json : JSON::Builder, enclosing_ns : ::String? = nil, seen : Set(::String) = Set(::String).new) : Nil
-        case @kind
-        when .null?, .boolean?, .int?, .long?, .float?, .double?, .bytes?, .string?
-          if @logical_type.nil? && @extra_props.nil?
-            json.string(@kind.avro_name)
-          else
-            json.object do
-              json.field "type", @kind.avro_name
-              if lt = @logical_type
-                json.field "logicalType", lt
-              end
-              if p = @precision
-                json.field "precision", p
-              end
-              if s = @scale
-                json.field "scale", s
-              end
-              write_extra(json)
-            end
+      protected def check_expansion : Nil
+        return if value_count <= MAX_NESTED_VALUES
+        raise SchemaError.new("Avro schema #{fullname} holds more than #{MAX_NESTED_VALUES} nested values")
+      end
+
+      # Returns `true` if no value of this schema occupies any bytes.
+      def zero_width? : Bool
+        cached = @zero_width
+        return cached unless cached.nil?
+        @zero_width = false # a record that contains itself has no finite value
+        @zero_width = case @kind
+                      when .null?   then true
+                      when .fixed?  then @fixed_size == 0
+                      when .record? then @fields.all?(&.schema.zero_width?)
+                      else               false
+                      end
+      end
+
+      # Serializes this schema to its JSON representation.
+      #
+      # Raises `SchemaError` if the schema is nested too deeply to be parsed again, or if
+      # different types have the same full name.
+      def to_json : ::String
+        ::String.build { |io| write_json(io) }
+      end
+
+      # Raises if a full name belongs to different types, as all but the first one would
+      # be written as references to that.
+      protected def check_names(types : Hash(::String, Schema)) : Nil
+        if fn = fullname
+          if other = types[fn]?
+            return if other == self
+            raise SchemaError.new("Avro schema has different types named #{fn.inspect}")
           end
-        when .union?
-          json.array do
-            @branches.each { |b| b.to_json(json, enclosing_ns, seen) }
-          end
-        when .array?
-          json.object do
-            json.field "type", "array"
-            json.field "items" do
-              @items.not_nil!.to_json(json, enclosing_ns, seen)
-            end
-            if lt = @logical_type
-              json.field "logicalType", lt
-            end
-            write_extra(json)
-          end
-        when .map?
-          json.object do
-            json.field "type", "map"
-            json.field "values" do
-              @values.not_nil!.to_json(json, enclosing_ns, seen)
-            end
-            write_extra(json)
-          end
-        when .fixed?
-          fn = fullname.not_nil!
-          if seen.includes?(fn)
-            json.string(fn)
-            return
-          end
-          seen << fn
-          json.object do
-            json.field "type", "fixed"
-            json.field "name", @name.not_nil!
-            if ns = @namespace
-              json.field "namespace", ns if ns != enclosing_ns
-            end
-            json.field "size", @fixed_size
-            unless @aliases.empty?
-              json.field "aliases", @aliases
-            end
-            if lt = @logical_type
-              json.field "logicalType", lt
-            end
-            if p = @precision
-              json.field "precision", p
-            end
-            if s = @scale
-              json.field "scale", s
-            end
-            write_extra(json)
-          end
-        when .enum?
-          fn = fullname.not_nil!
-          if seen.includes?(fn)
-            json.string(fn)
-            return
-          end
-          seen << fn
-          json.object do
-            json.field "type", "enum"
-            json.field "name", @name.not_nil!
-            if ns = @namespace
-              json.field "namespace", ns if ns != enclosing_ns
-            end
-            if d = @doc
-              json.field "doc", d
-            end
-            json.field "symbols", @symbols
-            if ds = @default_symbol
-              json.field "default", ds
-            end
-            unless @aliases.empty?
-              json.field "aliases", @aliases
-            end
-            write_extra(json)
-          end
-        when .record?
-          fn = fullname.not_nil!
-          if seen.includes?(fn)
-            json.string(fn)
-            return
-          end
-          seen << fn
-          json.object do
-            json.field "type", "record"
-            json.field "name", @name.not_nil!
-            if ns = @namespace
-              json.field "namespace", ns if ns != enclosing_ns
-            end
-            if d = @doc
-              json.field "doc", d
-            end
-            unless @aliases.empty?
-              json.field "aliases", @aliases
-            end
-            json.field "fields" do
-              json.array do
-                @fields.each { |f| f.to_json(json, @namespace || enclosing_ns, seen) }
-              end
-            end
-            write_extra(json)
-          end
+          types[fn] = self
         end
+        @fields.each(&.schema.check_names(types))
+        @branches.each(&.check_names(types))
+        @items.try(&.check_names(types))
+        @values.try(&.check_names(types))
+      end
+
+      private def write_json(io : IO) : Nil
+        check_names({} of ::String => Schema)
+        json = JSON::Builder.new(io)
+        json.max_nesting = MAX_JSON_NESTING
+        json.document { to_json(json) }
+      rescue ex : JSON::Error
+        raise SchemaError.new("Cannot serialize Avro schema: #{ex.message}")
+      end
+
+      # Writes this schema into `json`. Named types already written, listed in
+      # `seen`, are written as references, and namespaces are written where they
+      # differ from `enclosing_ns`.
+      def to_json(json : JSON::Builder, enclosing_ns : ::String? = nil, seen : Set(::String) = Set(::String).new) : Nil
+        if fn = fullname
+          return json.string(fn) unless seen.add?(fn)
+        elsif @kind.primitive? && @logical_type.nil? && @extra_props.nil?
+          return json.string(@kind.avro_name)
+        elsif @kind.union?
+          return json.array { @branches.each(&.to_json(json, enclosing_ns, seen)) }
+        end
+
+        json.object do
+          json.field "type", @kind.avro_name
+          write_name(json, enclosing_ns)
+          case @kind
+          when .array?
+            json.field("items") { @items.not_nil!.to_json(json, enclosing_ns, seen) }
+          when .map?
+            json.field("values") { @values.not_nil!.to_json(json, enclosing_ns, seen) }
+          when .fixed?
+            json.field "size", @fixed_size
+          when .enum?
+            json.field "symbols", @symbols
+            @default_symbol.try { |symbol| json.field "default", symbol }
+          when .record?
+            json.field("fields") do
+              json.array { @fields.each(&.to_json(json, @namespace, seen)) }
+            end
+          else
+            # Primitive types have no attributes of their own.
+          end
+          @logical_type.try { |type| json.field "logicalType", type }
+          @precision.try { |precision| json.field "precision", precision }
+          @scale.try { |scale| json.field "scale", scale }
+          write_extra(json)
+        end
+      end
+
+      private def write_name(json : JSON::Builder, enclosing_ns : ::String?) : Nil
+        name = @name || return
+        json.field "name", name
+        namespace = @namespace || ""
+        json.field "namespace", namespace unless namespace == (enclosing_ns || "")
+        @doc.try { |doc| json.field "doc", doc }
+        json.field "aliases", @aliases unless @aliases.empty?
+      end
+
+      # Copy of an unnamed schema with the given attributes added.
+      protected def with_attributes(
+        logical_type : ::String?,
+        precision : Int32?,
+        scale : Int32?,
+        extra_props : Hash(::String, JSON::Any)?,
+      ) : Schema
+        own = @extra_props
+        Schema.new(
+          @kind,
+          items: @items,
+          values: @values,
+          logical_type: @logical_type || logical_type,
+          precision: @precision || precision,
+          scale: @scale || scale,
+          extra_props: own && extra_props ? extra_props.merge(own) : own || extra_props,
+        )
       end
 
       private def write_extra(json : JSON::Builder) : Nil
@@ -876,32 +933,40 @@ module Arrow
 
       # Returns `true` if `other` is structurally equal to this schema.
       def ==(other : Schema) : Bool
+        same_as?(other, Set({UInt64, UInt64}).new)
+      end
+
+      # `compared` holds the pairs of records being compared, as records may
+      # contain themselves.
+      protected def same_as?(other : Schema, compared : Set({UInt64, UInt64})) : Bool
         return true if same?(other)
         return false unless @kind == other.kind && @logical_type == other.logical_type &&
-                            @precision == other.precision && @scale == other.scale
+                            @precision == other.precision && @scale == other.scale &&
+                            fullname == other.fullname
         case @kind
-        when .null?, .boolean?, .int?, .long?, .float?, .double?, .bytes?, .string?
-          true
         when .fixed?
-          fullname == other.fullname && @fixed_size == other.fixed_size
+          @fixed_size == other.fixed_size
         when .enum?
-          fullname == other.fullname && @symbols == other.symbols
+          @symbols == other.symbols
         when .array?
-          @items == other.items
+          @items.not_nil!.same_as?(other.items.not_nil!, compared)
         when .map?
-          @values == other.values
+          @values.not_nil!.same_as?(other.values.not_nil!, compared)
         when .union?
-          @branches == other.branches
+          @branches.size == other.branches.size &&
+            @branches.zip(other.branches).all? { |a, b| a.same_as?(b, compared) }
         when .record?
-          fullname == other.fullname && @fields == other.fields
+          return true unless compared.add?({object_id, other.object_id})
+          @fields.size == other.fields.size &&
+            @fields.zip(other.fields).all? { |a, b| a.same_as?(b, compared) }
         else
-          false
+          true
         end
       end
 
       # Writes the JSON schema representation of this schema to `io`.
       def to_s(io : IO) : Nil
-        io << to_json
+        write_json(io)
       end
     end
   end

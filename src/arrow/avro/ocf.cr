@@ -1,17 +1,17 @@
-require "compress/deflate"
-require "digest/crc32"
 require "random/secure"
-require "snappy"
 require "./codec"
-require "./snappy"
+require "./codecs/block_codec"
+require "./legacy_file"
 
 module Arrow
   module Avro
     # Compression codecs supported for Apache Avro Object Container File (OCF) blocks.
     #
     # - `Null`: uncompressed blocks
-    # - `Deflate`: raw RFC 1951 deflate via Crystal stdlib `Compress::Deflate`
+    # - `Deflate`: raw RFC 1951 deflate via zlib
     # - `Snappy`: Snappy block framing via `compress-cr/snappy` plus trailing 4-byte IEEE CRC32
+    # - `Zstandard`: Zstandard frames via `compress-cr/zstd`
+    # - `Bzip2`, `Xz`: pure-Crystal bzip2 and xz (LZMA2) streams
     #
     # ```
     # codec = Arrow::Avro::OcfCodec.from_avro_name("snappy")
@@ -25,27 +25,46 @@ module Arrow
       Deflate
       # Snappy compression with trailing 4-byte IEEE CRC32 checksum (`"snappy"`).
       Snappy
+      # Zstandard compression (`"zstandard"`).
+      Zstandard
+      # Bzip2 compression (`"bzip2"`).
+      Bzip2
+      # XZ (LZMA2) compression (`"xz"`).
+      Xz
 
       # Returns the canonical Avro OCF `avro.codec` metadata name for this codec.
       def avro_name : ::String
         case self
-        when .null?    then "null"
-        when .deflate? then "deflate"
-        when .snappy?  then "snappy"
-        else                raise CodecError.new("Unknown OCF codec: #{self}")
+        in .null?      then "null"
+        in .deflate?   then "deflate"
+        in .snappy?    then "snappy"
+        in .zstandard? then "zstandard"
+        in .bzip2?     then "bzip2"
+        in .xz?        then "xz"
         end
       end
 
-      # Parses an Avro OCF `avro.codec` metadata name (`"null"`, `""`, `"deflate"`,
-      # or `"snappy"`) into an `OcfCodec`.
+      # Parses an Avro OCF `avro.codec` metadata name (for example `"deflate"`; `""`
+      # is `"null"`) into an `OcfCodec`.
       #
       # Raises `CodecError` for unsupported codec names.
       def self.from_avro_name(name : ::String) : OcfCodec
         case name
-        when "null", "" then Null
-        when "deflate"  then Deflate
-        when "snappy"   then Snappy
-        else                 raise CodecError.new("Unsupported Avro OCF codec: #{name.inspect}")
+        when "null", ""  then Null
+        when "deflate"   then Deflate
+        when "snappy"    then Snappy
+        when "zstandard" then Zstandard
+        when "bzip2"     then Bzip2
+        when "xz"        then Xz
+        else                  raise CodecError.new("Unsupported Avro OCF codec: #{name.inspect}")
+        end
+      end
+
+      # Returns the compression levels to choose from, or `nil` if there is no choice.
+      def levels : Range(Int32, Int32)?
+        case self
+        when .deflate?   then 0..9
+        when .zstandard? then 1..22
         end
       end
 
@@ -53,42 +72,14 @@ module Arrow
       #
       # Raises `CodecError` if compression fails.
       def compress(uncompressed : Bytes) : Bytes
-        case self
-        when .null?
-          uncompressed
-        when .deflate?
-          begin
-            io = IO::Memory.new
-            Compress::Deflate::Writer.open(io, level: 1) { |w| w.write(uncompressed) }
-            io.to_slice
-          rescue ex : Compress::Deflate::Error
-            raise CodecError.new(ex.message)
-          end
-        when .snappy?
-          SnappyCodec.compress_avro_block(uncompressed)
-        else
-          raise CodecError.new("Unsupported OCF codec: #{self}")
-        end
+        BlockCodec.new(self).compress(uncompressed).dup
       end
 
-      # Decompresses a `compressed` OCF block payload according to this codec.
+      # Decompresses a `compressed` OCF block payload of up to `max_size` bytes.
       #
-      # Raises `CodecError` if decompression or checksum verification fails.
-      def decompress(compressed : Bytes) : Bytes
-        case self
-        when .null?
-          compressed
-        when .deflate?
-          begin
-            Compress::Deflate::Reader.open(IO::Memory.new(compressed, writable: false), &.getb_to_end)
-          rescue ex : Compress::Deflate::Error
-            raise CodecError.new(ex.message)
-          end
-        when .snappy?
-          SnappyCodec.decompress_avro_block(compressed)
-        else
-          raise CodecError.new("Unsupported OCF codec: #{self}")
-        end
+      # Raises `CodecError` if the block is corrupt or larger.
+      def decompress(compressed : Bytes, max_size : Int32 = OcfReader::DEFAULT_MAX_BLOCK_SIZE) : Bytes
+        BlockCodec.new(self, max_size).decompress(compressed).dup
       end
     end
 
@@ -152,15 +143,14 @@ module Arrow
       @io : IO
       @block_buf : IO::Memory
       @block_count : Int64 = 0_i64
-      @snappy_ht : Slice(UInt16)? = nil
-      @snappy_buf : Bytes = Bytes.empty
-      @deflate_io : IO::Memory? = nil
+      @block_codec : BlockCodec
 
       # Creates an `OcfWriter` targeting `io` and immediately writes the OCF file header.
       #
       # Custom `metadata` entries may be passed alongside the automatically populated
       # `avro.schema` and `avro.codec` entries. Raises `CodecError` if an explicit
-      # `sync_marker` is not `SYNC_SIZE` bytes.
+      # `sync_marker` is not `SYNC_SIZE` bytes, and `ArgumentError` if `compression_level`
+      # is not among the `OcfCodec#levels`. Without one, deflate uses 1 and zstandard 3.
       def initialize(
         @io : IO,
         @schema : Schema,
@@ -168,7 +158,9 @@ module Arrow
         metadata : Hash(::String, ::String | Bytes)? = nil,
         sync_marker : Bytes? = nil,
         @sync_interval : Int32 = DEFAULT_SYNC_INTERVAL,
+        compression_level : Int32? = nil,
       )
+        @block_codec = BlockCodec.new(@codec, level: compression_level)
         @sync_marker = if sm = sync_marker
                          raise CodecError.new("OCF sync marker must be #{SYNC_SIZE} bytes, got #{sm.size}") unless sm.size == SYNC_SIZE
                          sm.dup
@@ -197,9 +189,10 @@ module Arrow
         metadata : Hash(::String, ::String | Bytes)? = nil,
         sync_marker : Bytes? = nil,
         sync_interval : Int32 = DEFAULT_SYNC_INTERVAL,
+        compression_level : Int32? = nil,
         &
       ) : Int64
-        writer = new(io, schema, codec, metadata, sync_marker, sync_interval)
+        writer = new(io, schema, codec, metadata, sync_marker, sync_interval, compression_level)
         begin
           yield writer
         ensure
@@ -212,65 +205,48 @@ module Arrow
       # data block whenever the buffer reaches `#sync_interval`.
       def append(value : Value, include_block_size : Bool = false) : Nil
         raise CodecError.new("OcfWriter is already closed") if @closed
-        BinaryEncoder.write(@block_buf, @schema, value, include_block_size)
+        start = @block_buf.size
+        begin
+          BinaryEncoder.write(@block_buf, @schema, value, include_block_size)
+        rescue ex
+          # Drop the partially encoded record so the block stays valid.
+          intact = @block_buf.to_slice[0, start]
+          @block_buf = IO::Memory.new
+          @block_buf.write(intact)
+          raise ex
+        end
         @block_count += 1_i64
         @records_written += 1_i64
         flush_block if @block_buf.size >= @sync_interval
       end
 
-      # Writes a pre-encoded Avro binary block of `object_count` records directly.
+      # Writes a pre-encoded Avro binary block of `object_count` records directly. If `io`
+      # fails, now or in `#flush_block`, nothing more can be written, as parts of the block
+      # may be in the file.
       def write_raw_block(object_count : Int64, uncompressed_payload : Bytes) : Nil
         raise CodecError.new("OcfWriter is already closed") if @closed
         return if object_count == 0_i64
         flush_block if @block_count > 0_i64
-        compressed = compress_block(uncompressed_payload)
+        write_block(object_count, @block_codec.compress(uncompressed_payload))
+        @records_written += object_count
+      end
+
+      private def write_block(object_count : Int64, compressed : Bytes) : Nil
         BinaryEncoder.write_zigzag_long(@io, object_count)
         BinaryEncoder.write_zigzag_long(@io, compressed.size.to_i64)
         @io.write(compressed) unless compressed.empty?
         @io.write(@sync_marker)
-        @records_written += object_count
+      rescue ex
+        @closed = true
+        raise ex
       end
 
       # Flushes any buffered records as a single compressed OCF data block.
       def flush_block : Nil
         return if @block_count == 0_i64
-        uncompressed = @block_buf.to_slice
-        compressed = compress_block(uncompressed)
-        BinaryEncoder.write_zigzag_long(@io, @block_count)
-        BinaryEncoder.write_zigzag_long(@io, compressed.size.to_i64)
-        @io.write(compressed) unless compressed.empty?
-        @io.write(@sync_marker)
+        write_block(@block_count, @block_codec.compress(@block_buf.to_slice))
         @block_buf.clear
         @block_count = 0_i64
-      end
-
-      private def compress_block(uncompressed : Bytes) : Bytes
-        if @codec.snappy?
-          needed = ::Snappy.max_compressed_length(uncompressed.size) + 4
-          if @snappy_buf.size < needed
-            @snappy_buf = Bytes.new(Math.max(needed, @snappy_buf.size * 2))
-          end
-          ht = @snappy_ht ||= Slice(UInt16).new(::Snappy::HASH_SIZE, 0_u16)
-          written = begin
-            ::Snappy.compress_into(uncompressed, @snappy_buf.to_unsafe, ht)
-          rescue ex : ::Snappy::Error
-            raise CodecError.new(ex.message)
-          end
-          crc = Digest::CRC32.checksum(uncompressed)
-          IO::ByteFormat::BigEndian.encode(crc, @snappy_buf[written, 4])
-          @snappy_buf[0, written + 4]
-        elsif @codec.deflate?
-          io = @deflate_io ||= IO::Memory.new
-          io.clear
-          begin
-            Compress::Deflate::Writer.open(io, level: 1) { |w| w.write(uncompressed) }
-          rescue ex : Compress::Deflate::Error
-            raise CodecError.new(ex.message)
-          end
-          io.to_slice
-        else
-          @codec.compress(uncompressed)
-        end
       end
 
       # Flushes any remaining buffered records and marks the writer closed.
@@ -303,6 +279,9 @@ module Arrow
     # rows = reader.read_all
     # ```
     class OcfReader
+      # Default limit of the size of a decompressed block: 1 GiB.
+      DEFAULT_MAX_BLOCK_SIZE = 1 << 30
+
       # Writer schema parsed from the OCF `avro.schema` header entry.
       getter schema : Schema
       # Optional reader schema for Avro schema evolution during `#each` and `#read_all`.
@@ -316,8 +295,8 @@ module Arrow
 
       @io : IO
       @comp_scratch : Bytes = Bytes.empty
-      @decomp_scratch : Bytes = Bytes.empty
-      @deflate_io : IO::Memory? = nil
+      @legacy : LegacyFile? = nil
+      @block_codec : BlockCodec
 
       # Opens an `OcfReader` on `io` and parses the OCF header, schema, codec,
       # and sync marker.
@@ -325,12 +304,25 @@ module Arrow
       # If `reader_schema` is provided, `#each` and `#read_all` resolve records
       # from `#schema` into `reader_schema`. Raises `CodecError` on invalid or
       # truncated headers.
-      def initialize(@io : IO, @reader_schema : Schema? = nil)
+      #
+      # A block that is larger than `max_block_size` bytes when decompressed raises
+      # `CodecError` when it is read.
+      def initialize(@io : IO, @reader_schema : Schema? = nil, *, max_block_size : Int32 = DEFAULT_MAX_BLOCK_SIZE)
         magic = Bytes.new(4)
         begin
           @io.read_fully(magic)
         rescue IO::EOFError
           raise CodecError.new("Truncated Avro OCF header (missing magic)")
+        end
+        if magic == LegacyFile::MAGIC
+          legacy = LegacyFile.new(@io)
+          @legacy = legacy
+          @metadata = legacy.metadata
+          @sync_marker = legacy.sync_marker
+          @schema = legacy.schema
+          @codec = OcfCodec::Null
+          @block_codec = BlockCodec.new(@codec, max_block_size)
+          return
         end
         unless magic == OCF_MAGIC
           raise CodecError.new("Invalid Avro OCF magic: expected Obj\\x01, got #{magic.inspect}")
@@ -341,6 +333,7 @@ module Arrow
           count = BinaryDecoder.read_zigzag_long(@io)
           break if count == 0_i64
           if count < 0_i64
+            raise CodecError.new("Invalid Avro OCF metadata block count: #{count}") if count == Int64::MIN
             count = -count
             _byte_size = BinaryDecoder.read_zigzag_long(@io)
           end
@@ -363,6 +356,7 @@ module Arrow
 
         codec_bytes = @metadata["avro.codec"]?
         @codec = codec_bytes ? OcfCodec.from_avro_name(::String.new(codec_bytes)) : OcfCodec::Null
+        @block_codec = BlockCodec.new(@codec, max_block_size)
       end
 
       # Returns the UTF-8 string value of OCF header metadata entry `key`, or `nil` if absent.
@@ -376,8 +370,11 @@ module Arrow
         res = read_raw_block_header_and_compressed(reuse_comp_buf: !@codec.null?)
         return nil unless res
         object_count, compressed = res
-        payload = @codec.decompress(compressed)
+        payload = @block_codec.decompress(compressed)
+        payload = payload.dup unless @codec.null?
         OcfBlock.new(object_count, payload)
+      ensure
+        Arrow.keep_alive(self)
       end
 
       # Streams blocks yielding `{object_count, decompressed_payload}` where `payload`
@@ -389,18 +386,11 @@ module Arrow
       end
 
       # :nodoc:
-      protected def next_block_scratch : {Int64, Bytes}?
+      def next_block_scratch : {Int64, Bytes}?
         res = read_raw_block_header_and_compressed(reuse_comp_buf: true)
         return nil unless res
         object_count, compressed = res
-        payload = if @codec.snappy?
-                    decompress_snappy_scratch(compressed)
-                  elsif @codec.deflate?
-                    decompress_deflate_scratch(compressed)
-                  else
-                    @codec.decompress(compressed)
-                  end
-        {object_count, payload}
+        {object_count, @block_codec.decompress(compressed)}
       end
 
       # Scans all remaining OCF block headers without decompressing payloads,
@@ -409,6 +399,7 @@ module Arrow
         blocks = 0
         rows = 0_i64
         while object_count = skip_raw_block
+          raise CodecError.new("Avro OCF row count overflow") if rows > Int64::MAX - object_count
           blocks += 1
           rows += object_count
         end
@@ -432,10 +423,14 @@ module Arrow
         end
         object_count = ((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!)
         raise CodecError.new("Invalid negative OCF block object_count: #{object_count}") if object_count < 0
+        BinaryDecoder.check_zero_width_count(object_count, @schema)
         object_count
       end
 
       private def skip_raw_block : Int64?
+        if legacy = @legacy
+          return legacy.next_block.try(&.[0])
+        end
         object_count = read_block_object_count
         return nil unless object_count
 
@@ -443,12 +438,11 @@ module Arrow
         raise CodecError.new("Invalid negative OCF block byte_count: #{byte_count}") if byte_count < 0
 
         if (mem = @io).is_a?(IO::Memory)
-          bc = byte_count.to_i32
           pos = mem.pos
-          if pos + bc > mem.bytesize
+          if byte_count > mem.bytesize - pos
             raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
           end
-          pos += bc
+          pos += byte_count.to_i32
           if pos + SYNC_SIZE > mem.bytesize
             raise CodecError.new("Unexpected EOF reading OCF block sync marker")
           end
@@ -480,59 +474,21 @@ module Arrow
         object_count
       end
 
-      private def decompress_deflate_scratch(compressed : Bytes) : Bytes
-        io = @deflate_io ||= IO::Memory.new
-        io.clear
-        begin
-          Compress::Deflate::Reader.open(IO::Memory.new(compressed, writable: false)) { |r| IO.copy(r, io) }
-        rescue ex : Compress::Deflate::Error
-          raise CodecError.new(ex.message)
-        end
-        io.to_slice
-      end
-
-      private def decompress_snappy_scratch(block : Bytes) : Bytes
-        raise CodecError.new("Truncated Avro Snappy block (missing 4-byte CRC32)") if block.size < 4
-        payload = block[0, block.size - 4]
-        expected_crc = IO::ByteFormat::BigEndian.decode(UInt32, block[block.size - 4, 4])
-        ulen = begin
-          ::Snappy.uncompressed_length(payload)
-        rescue ex : ::Snappy::Error
-          raise CodecError.new(ex.message)
-        end
-        uncompressed = if ulen == 0
-                         Bytes.empty
-                       else
-                         if @decomp_scratch.size < ulen
-                           @decomp_scratch = Bytes.new(Math.max(ulen, @decomp_scratch.size * 2))
-                         end
-                         written = begin
-                           ::Snappy.decompress_into(payload, @decomp_scratch.to_unsafe, ulen)
-                         rescue ex : ::Snappy::Error
-                           raise CodecError.new(ex.message)
-                         end
-                         @decomp_scratch[0, written]
-                       end
-        actual_crc = Digest::CRC32.checksum(uncompressed)
-        unless actual_crc == expected_crc
-          raise CodecError.new(
-            "Avro Snappy CRC32 mismatch: expected 0x#{expected_crc.to_s(16)}, got 0x#{actual_crc.to_s(16)}"
-          )
-        end
-        uncompressed
-      end
-
       private def read_raw_block_header_and_compressed(reuse_comp_buf : Bool) : {Int64, Bytes}?
+        if legacy = @legacy
+          return legacy.next_block
+        end
         object_count = read_block_object_count
         return nil unless object_count
 
         byte_count = BinaryDecoder.read_zigzag_long(@io)
         raise CodecError.new("Invalid negative OCF block byte_count: #{byte_count}") if byte_count < 0
+        raise CodecError.new("Avro OCF block of #{byte_count} bytes exceeds #{Int32::MAX}") if byte_count > Int32::MAX
         bc = byte_count.to_i32
 
         if (mem = @io).is_a?(IO::Memory)
           pos = mem.pos
-          if pos + bc > mem.bytesize
+          if bc > mem.bytesize - pos
             raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
           end
           compressed = bc > 0 ? Bytes.new(mem.buffer + pos, bc) : Bytes.empty
@@ -549,7 +505,7 @@ module Arrow
 
         compressed = if bc == 0
                        Bytes.empty
-                     elsif reuse_comp_buf
+                     elsif reuse_comp_buf && bc <= Math.max(@comp_scratch.size, 1_048_576)
                        if @comp_scratch.size < bc
                          @comp_scratch = Bytes.new(Math.max(bc, @comp_scratch.size * 2))
                        end
@@ -561,12 +517,8 @@ module Arrow
                        end
                        slice
                      else
-                       buf = Bytes.new(bc)
-                       begin
-                         @io.read_fully(buf)
-                       rescue IO::EOFError
-                         raise CodecError.new("Unexpected EOF reading OCF block payload (#{byte_count} bytes)")
-                       end
+                       buf = BinaryDecoder.read_exact(@io, byte_count, "OCF block payload")
+                       @comp_scratch = buf if reuse_comp_buf
                        buf
                      end
 
@@ -604,6 +556,9 @@ module Arrow
             block.object_count.times do
               yield BinaryDecoder.read(bio, @schema)
             end
+          end
+          if bio.pos != block.payload.size
+            raise CodecError.new("Avro OCF block has #{block.payload.size - bio.pos} bytes left after its last record")
           end
         end
       end

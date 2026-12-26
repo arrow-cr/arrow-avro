@@ -37,19 +37,32 @@ module Arrow
       def decompress_avro_block(block : Bytes) : Bytes
         raise CodecError.new("Truncated Avro Snappy block (missing 4-byte CRC32)") if block.size < 4
         payload = block[0, block.size - 4]
-        expected_crc = IO::ByteFormat::BigEndian.decode(UInt32, block[block.size - 4, 4])
         uncompressed = begin
+          check_expansion(::Snappy.uncompressed_length(payload), payload.size)
           ::Snappy.decompress(payload)
         rescue ex : ::Snappy::Error
           raise CodecError.new(ex.message)
         end
-        actual_crc = Digest::CRC32.checksum(uncompressed)
-        unless actual_crc == expected_crc
-          raise CodecError.new(
-            "Avro Snappy CRC32 mismatch: expected 0x#{expected_crc.to_s(16)}, got 0x#{actual_crc.to_s(16)}"
-          )
-        end
+        check_crc(uncompressed, block[payload.size, 4])
         uncompressed
+      end
+
+      # :nodoc:
+      def check_crc(uncompressed : Bytes, stored : Bytes) : Nil
+        expected = IO::ByteFormat::BigEndian.decode(UInt32, stored)
+        actual = Digest::CRC32.checksum(uncompressed)
+        return if actual == expected
+        raise CodecError.new("Avro Snappy CRC32 mismatch: expected 0x#{expected.to_s(16)}, got 0x#{actual.to_s(16)}")
+      end
+
+      # :nodoc:
+      #
+      # Snappy emits at most 64 bytes per 3-byte element, so a larger declared
+      # length is corrupt and must not be allocated.
+      def check_expansion(uncompressed_size : Int32, compressed_size : Int32) : Nil
+        if uncompressed_size.to_i64 > compressed_size.to_i64 * 64
+          raise CodecError.new("Corrupt Snappy block: #{compressed_size} bytes cannot expand to #{uncompressed_size}")
+        end
       end
     end
   end

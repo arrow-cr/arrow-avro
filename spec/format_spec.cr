@@ -133,3 +133,16 @@ describe Arrow::Avro::Format do
     end
   end
 end
+
+describe "Arrow::Avro::Format#write_stream" do
+  it "closes the stream when it refuses the schema" do
+    pool = Arrow::MemoryPool.new
+    column = Arrow::Decimal128Array.from_values([1_i128], 38, -2, pool: pool)
+    schema = Arrow::Schema.new([Arrow::Field.new("a", column.data_type, nullable: true)])
+    batch = Arrow::RecordBatch.new(schema, [column] of Arrow::ColumnArray)
+    stream = Arrow::ArrayBatchStream.from_retained(schema, [batch])
+    batch.release
+    expect_raises(Arrow::Avro::SchemaError) { Arrow::Avro::Format.new.write_stream(IO::Memory.new, stream) }
+    pool.live_allocations.should eq 0
+  end
+end

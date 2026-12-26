@@ -20,17 +20,37 @@ module Arrow
       getter block_rows : Int32
       # Target number of rows per `Arrow::RecordBatch` when reading.
       getter batch_size : Int32
+      # Whether arrays, maps, records, and unions are read as JSON text, as in
+      # arrow-avro 1.0.0, instead of as lists, maps, structs, and unions.
+      getter? nested_as_json : Bool
+      # Largest size of a decompressed block that is read.
+      getter max_block_size : Int32
+      # Whether unions of more than one type besides null are read as text or JSON.
+      getter? unions_as_json : Bool
+      # Whether enums are read as dictionaries of their symbols instead of as text.
+      getter? enums_as_dictionary : Bool
+      # Whether UUIDs stored as text are read as text instead of as `FixedSizeBinary(16)`.
+      getter? uuids_as_text : Bool
+      # Compression level for `OcfCodec#levels`, or `nil` for a fast one.
+      getter compression_level : Int32?
 
       # Creates writer/reader options for `Arrow::Avro::Format`.
       #
-      # Raises `ArgumentError` if `block_rows` or `batch_size` is not positive.
+      # Raises `ArgumentError` if a size is not positive.
       def initialize(
         @codec : OcfCodec = OcfCodec::Null,
         @block_rows : Int32 = 4096,
         @batch_size : Int32 = 4096,
+        @nested_as_json : Bool = false,
+        @max_block_size : Int32 = OcfReader::DEFAULT_MAX_BLOCK_SIZE,
+        @unions_as_json : Bool = false,
+        @enums_as_dictionary : Bool = false,
+        @uuids_as_text : Bool = false,
+        @compression_level : Int32? = nil,
       )
         raise ArgumentError.new("block_rows must be > 0") if @block_rows <= 0
         raise ArgumentError.new("batch_size must be > 0") if @batch_size <= 0
+        raise ArgumentError.new("max_block_size must be > 0") if @max_block_size <= 0
       end
     end
 
@@ -106,14 +126,21 @@ module Arrow
       def initialize(@writer_options : WriterOptions = WriterOptions.new)
       end
 
-      # Creates an Avro `Format` with explicit `codec`, `block_rows`, and `batch_size`.
+      # Creates an Avro `Format` with explicit options.
       def initialize(
         *,
         codec : OcfCodec,
         block_rows : Int32 = 4096,
         batch_size : Int32 = 4096,
+        nested_as_json : Bool = false,
+        max_block_size : Int32 = OcfReader::DEFAULT_MAX_BLOCK_SIZE,
+        unions_as_json : Bool = false,
+        enums_as_dictionary : Bool = false,
+        uuids_as_text : Bool = false,
+        compression_level : Int32? = nil,
       )
-        @writer_options = WriterOptions.new(codec: codec, block_rows: block_rows, batch_size: batch_size)
+        @writer_options = WriterOptions.new(codec, block_rows, batch_size, nested_as_json, max_block_size,
+          unions_as_json, enums_as_dictionary, uuids_as_text, compression_level)
       end
 
       # Returns the configured OCF compression codec.
@@ -145,7 +172,13 @@ module Arrow
       # decompressing payloads, returning `FileMetadata`.
       def read_metadata(io : IO) : FileMetadata
         reader = OcfReader.new(io)
-        arrow_schema = ArrowSchemaMapper.to_arrow(reader.schema)
+        arrow_schema = ArrowSchemaMapper.to_arrow(
+          reader.schema,
+          nested_as_json: @writer_options.nested_as_json?,
+          unions_as_json: @writer_options.unions_as_json?,
+          enums_as_dictionary: @writer_options.enums_as_dictionary?,
+          uuids_as_text: @writer_options.uuids_as_text?,
+        )
         blocks, rows = reader.count_blocks_and_rows
         FileMetadata.new(
           schema: arrow_schema,
@@ -167,6 +200,11 @@ module Arrow
           pool: options.pool,
           projection: options.projection,
           batch_size: @writer_options.batch_size,
+          nested_as_json: @writer_options.nested_as_json?,
+          unions_as_json: @writer_options.unions_as_json?,
+          enums_as_dictionary: @writer_options.enums_as_dictionary?,
+          uuids_as_text: @writer_options.uuids_as_text?,
+          max_block_size: @writer_options.max_block_size,
         )
 
         if empty = preflight_stream(reader.full_schema, options)
@@ -186,7 +224,8 @@ module Arrow
 
       # Writes all `batches` conforming to `schema` to `io` as an Avro OCF file.
       def write_batches(io : IO, schema : Arrow::Schema, batches : ::Array(Arrow::RecordBatch)) : Nil
-        writer = AvroWriter.new(io, schema, codec: @writer_options.codec, block_rows: @writer_options.block_rows)
+        writer = AvroWriter.new(io, schema, codec: @writer_options.codec, block_rows: @writer_options.block_rows,
+          compression_level: @writer_options.compression_level)
         begin
           batches.each { |b| writer.write_batch(b) }
         ensure
@@ -197,19 +236,23 @@ module Arrow
       # Consumes `stream` (releasing each batch) and writes its rows to `io` as
       # an Avro OCF file, returning the total number of rows written.
       def write_stream(io : IO, stream : Arrow::BatchStream) : Int64
-        writer = AvroWriter.new(io, stream.schema, codec: @writer_options.codec, block_rows: @writer_options.block_rows)
+        # The stream is closed even if there is no writer for its schema.
+        writer = AvroWriter.new(io, stream.schema, codec: @writer_options.codec, block_rows: @writer_options.block_rows,
+          compression_level: @writer_options.compression_level)
         total_rows = 0_i64
-        begin
-          stream.each_batch do |batch|
-            begin
-              total_rows += writer.write_batch(batch)
-            ensure
-              batch.release
-            end
+        stream.each_batch do |batch|
+          begin
+            total_rows += writer.write_batch(batch)
+          ensure
+            batch.release
           end
-          total_rows
+        end
+        total_rows
+      ensure
+        begin
+          writer.try(&.close)
         ensure
-          writer.close
+          stream.close
         end
       end
     end

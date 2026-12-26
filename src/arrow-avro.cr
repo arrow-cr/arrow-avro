@@ -2,17 +2,19 @@ require "arrow-array"
 require "arrow-file"
 require "object-store"
 require "snappy"
+require "zstd"
 
 require "./arrow/avro/schema"
 require "./arrow/avro/snappy"
 require "./arrow/avro/codec"
+require "./arrow/avro/single_object"
 require "./arrow/avro/ocf"
 require "./arrow/avro/arrow"
 require "./arrow/avro/format"
 
 # Apache Arrow for Crystal namespace.
 module Arrow
-  # Pure-Crystal Apache Avro 1.11 codec, Object Container File (OCF) reader/writer,
+  # Apache Avro 1.11 codec, Object Container File (OCF) reader/writer,
   # and Apache Arrow streaming converter (`Arrow::File::Format` implementation).
   #
   # For Confluent Schema Registry wire-format support, also require
@@ -47,6 +49,6 @@ module Arrow
   # ```
   module Avro
     # Current version of the `arrow-avro` shard.
-    VERSION = "1.0.0"
+    VERSION = "1.0.1"
   end
 end

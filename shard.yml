@@ -1,13 +1,13 @@
 name: arrow-avro
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
   Pure-Crystal Apache Avro 1.11 codec (schema parser, binary encoder/decoder,
-  schema resolution, OCF container with Null/Deflate/Snappy, opt-in Confluent
-  Schema Registry wire codec, and Arrow RecordBatch streaming conversion) under
-  `Arrow::Avro`.
+  schema resolution, OCF container with every codec of the specification, single
+  object encoding, opt-in Confluent Schema Registry client, and Arrow RecordBatch
+  streaming conversion) under `Arrow::Avro`.
 
 dependencies:
   arrow-array:
@@ -21,6 +21,9 @@ dependencies:
     version: ~> 1.0.0
   snappy:
     github: compress-cr/snappy
+    version: ~> 1.0.0
+  zstd:
+    github: compress-cr/zstd
     version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-avro
